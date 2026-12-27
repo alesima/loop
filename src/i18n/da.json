@@ -10,6 +10,7 @@
   "Add photos, videos, or a text slide to begin": "Tilføj fotos, videoer eller et tekstslide for at begynde",
   "Add text slide": "Tilføj tekstslide",
   "Choose at least one TV first.": "Vælg mindst ét TV først.",
+  "Choose folder": "Vælg mappe",
   "Contacting the TV…": "Kontakter TV'et…",
   "Could not listen for the portal file picker response.": "Kunne ikke lytte efter svaret fra filvælgeren.",
   "Digital signage": "Digital skiltning",
@@ -25,6 +26,7 @@
   "None of those files is a supported image or video.": "Ingen af filerne er et understøttet billede eller en video.",
   "No font was found to draw text slides.": "Ingen skrifttype blev fundet til tekstslides.",
   "Open": "Åbn",
+  "Open Folder": "Åbn mappe",
   "Open Media Files": "Åbn mediefiler",
   "Playlist ready. Render the loop.": "Playliste klar. Render loopet.",
   "Quit": "Afslut",
@@ -56,6 +58,11 @@
   "Title": "Titel",
   "Up": "Op",
   "Video": "Video",
+  "Watch folder": "Overvågningsmappe",
+  "Watch folder is empty: %1": "Overvågningsmappen er tom: %1",
+  "Watch folder is unavailable: %1": "Overvågningsmappen er ikke tilgængelig: %1",
+  "Watch folder is off: %1": "Overvågningsmappen er slået fra: %1",
+  "Watching %1": "Overvåger %1",
   "ffmpeg was not found. Install it to render the loop.": "ffmpeg blev ikke fundet. Installer det for at rendre loopet.",
   "seconds": "sekunder"
 }

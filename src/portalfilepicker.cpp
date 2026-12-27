@@ -107,7 +107,7 @@ QByteArray portalPathBytes(const QString &path) {
     return bytes;
 }
 
-QString openFolder() {
+QString defaultFolder() {
     const QString pictures = QStandardPaths::writableLocation(QStandardPaths::PicturesLocation);
     return QDir(pictures).exists() ? pictures : QDir::homePath();
 }
@@ -126,11 +126,22 @@ void PortalFilePicker::openMedia() {
     options.insert(QStringLiteral("accept_label"), tr("Open"));
     options.insert(QStringLiteral("modal"), true);
     options.insert(QStringLiteral("multiple"), true);
-    options.insert(QStringLiteral("current_folder"), portalPathBytes(openFolder()));
+    options.insert(QStringLiteral("current_folder"), portalPathBytes(defaultFolder()));
     options.insert(QStringLiteral("filters"), QVariant::fromValue(mediaFilters()));
     options.insert(QStringLiteral("current_filter"), QVariant::fromValue(mediaFilter()));
 
     requestFile(QStringLiteral("OpenFile"), tr("Open Media Files"), options, Action::Open);
+}
+
+void PortalFilePicker::openFolder() {
+    QVariantMap options;
+    options.insert(QStringLiteral("accept_label"), tr("Open"));
+    options.insert(QStringLiteral("modal"), true);
+    options.insert(QStringLiteral("multiple"), false);
+    options.insert(QStringLiteral("directory"), true);
+    options.insert(QStringLiteral("current_folder"), portalPathBytes(defaultFolder()));
+
+    requestFile(QStringLiteral("OpenFile"), tr("Open Folder"), options, Action::Folder);
 }
 
 bool PortalFilePicker::connectToRequestPath(const QString &path) {
@@ -238,6 +249,12 @@ void PortalFilePicker::handleResponse(uint response, const QVariantMap &results)
     if (uris.isEmpty())
         return;
 
+    if (action == Action::Folder) {
+        const QString path = QUrl(uris.first()).toLocalFile();
+        if (!path.isEmpty())
+            emit folderSelected(path);
+        return;
+    }
     if (action != Action::Open)
         return;
     QList<QUrl> urls;

@@ -1091,9 +1091,11 @@ int Backend::secondsUntilClockChange(const QString &timeFormat, const QString &d
         return rem <= 0 ? 3600 : rem;
     }
     case Granularity::Day: {
-        const QDateTime next(now.date().addDays(1), QTime(0, 0), now.timeZone());
-        const int secs = now.secsTo(next);
-        return secs > 0 ? secs : 86400;
+        // Component arithmetic, not secsTo across midnight: the answer must
+        // not depend on the host timezone's DST rules for that night.
+        const int sinceMidnight = now.time().hour() * 3600 + now.time().minute() * 60 + now.time().second();
+        const int rem = 86400 - sinceMidnight;
+        return rem <= 0 ? 86400 : rem;
     }
     case Granularity::Never:
         return -1;

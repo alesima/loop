@@ -45,6 +45,11 @@ class Backend : public QObject {
     Q_PROPERTY(bool watchFolderEnabled READ watchFolderEnabled WRITE setWatchFolderEnabled NOTIFY watchFolderChanged)
     Q_PROPERTY(QString watchStatusText READ watchStatusText NOTIFY watchFolderChanged)
     Q_PROPERTY(bool watchFolderProblem READ watchFolderProblem NOTIFY watchFolderChanged)
+    Q_PROPERTY(QVariantList profiles READ profiles NOTIFY profilesChanged)
+    Q_PROPERTY(QStringList profileNames READ profileNames NOTIFY profilesChanged)
+    Q_PROPERTY(QString currentProfileId READ currentProfileId NOTIFY profilesChanged)
+    Q_PROPERTY(QString currentProfileName READ currentProfileName NOTIFY profilesChanged)
+    Q_PROPERTY(int currentProfileIndex READ currentProfileIndex NOTIFY profilesChanged)
 
 public:
     explicit Backend(FilePicker *picker = nullptr, const QString &appDataDir = {}, QObject *parent = nullptr);
@@ -69,20 +74,41 @@ public:
     QUrl previewUrl() const;
     int resolutionHeight() const { return m_resolutionHeight; }
     Q_INVOKABLE void setResolutionHeight(int height);
-    double fadeSeconds() const { return m_fadeSeconds; }
+    double fadeSeconds() const;
     void setFadeSeconds(double seconds);
-    bool kenBurns() const { return m_kenBurns; }
+    bool kenBurns() const;
     void setKenBurns(bool enabled);
     QString statusText() const { return m_statusText; }
-    QString watchFolder() const { return m_watchFolder; }
-    bool watchFolderEnabled() const { return m_watchFolderEnabled; }
+    QString watchFolder() const;
+    bool watchFolderEnabled() const;
     Q_INVOKABLE void setWatchFolderEnabled(bool enabled);
     QString watchStatusText() const { return m_watchStatusText; }
     bool watchFolderProblem() const { return m_watchProblem; }
 
+    QVariantList profiles() const { return m_profilesCache; }
+    QStringList profileNames() const;
+    QString currentProfileId() const { return m_currentProfileId; }
+    QString currentProfileName() const;
+    int currentProfileIndex() const;
+    Q_INVOKABLE QString addProfile(const QString &name);
+    Q_INVOKABLE void renameProfile(const QString &profileId, const QString &name);
+    Q_INVOKABLE void removeProfile(const QString &profileId);
+    Q_INVOKABLE void setCurrentProfile(const QString &profileId);
+    Q_INVOKABLE void setCurrentProfileIndex(int index);
+    Q_INVOKABLE void setTvProfile(int tvIndex, const QString &profileId);
+
     void setTvDescriptionUrl(const QString &url);
-    QString renderedPath() const { return outputPath(); }
-    double resumePosition() const { return m_savedSec; }
+    void addTvDescriptionUrl(const QString &url);
+    QString profileIdForTv(const QString &descriptionUrl) const;
+    // Reads only the saved profile names and TV assignments, for the
+    // read-only CLI queries (check/status): no watch-folder sync, no
+    // playlist rewrite, nothing a status command should cause.
+    void loadTvProfileAssignments();
+    QString renderedPath() const;
+    Q_INVOKABLE QString profileOutputPath(const QString &profileId) const { return outputPath(profileId); }
+    QString profileServerUrl(const QString &profileId) const;
+    double resumePosition() const;
+    double resumePositionFor(const QString &profileId) const;
     bool pendingClockRefresh() const { return m_pendingClockRefresh; }
     Q_INVOKABLE void pollNow() { pollSignage(); }
     // Starts a background clock refresh when the lines a clock slide (or a
@@ -110,6 +136,7 @@ public:
     Q_INVOKABLE void scan();
     Q_INVOKABLE void setTvChosen(int index, bool chosen);
     Q_INVOKABLE void render();
+    Q_INVOKABLE void renderAll();
     Q_INVOKABLE void startSignage();
     Q_INVOKABLE void stopSignage();
     Q_INVOKABLE void setMonitoring(bool active);
@@ -118,6 +145,13 @@ public:
 
     // Pure helpers, tested without any device or running ffmpeg.
     static QString kindForPath(const QString &path);
+    // The stable ids, loop file names, and server routes of the profiles:
+    // the migrated single playlist keeps the id "default", its file name
+    // loop.mp4, and its route /loop.mp4, so nothing that pointed at the
+    // old loop moves; every later profile gets "profile-<n>".
+    static QString nextProfileId(const QStringList &existingIds);
+    static QString loopFileNameForProfile(const QString &profileId);
+    static QString routeForProfile(const QString &profileId);
 
     // The file-to-item mapping of the watch folder, without a filesystem: a
     // folder-owned item whose file is gone leaves, a supported file that is
@@ -197,6 +231,7 @@ signals:
     void settingsChanged();
     void statusChanged();
     void watchFolderChanged();
+    void profilesChanged();
     void scanFinished();
     void renderFinished(bool ok);
     void signageFinished(bool ok);
@@ -217,12 +252,27 @@ private:
         QString kenBurnsDirection = "in"; // in, out, left, or right
         bool fromWatch = false; // the watch folder owns this item: its removal leaves the playlist
     };
+    // One named playlist: its items and its own render settings (transition,
+    // photo motion, watch folder), dirtied by any edit to them. The rendered
+    // loop sits at outputPath(id), and the saved playback position is keyed
+    // by the same id, so profiles never resume into each other's loops.
+    struct Profile {
+        QString id;
+        QString name;
+        QVector<Item> items;
+        double fadeSeconds = 1.0; // playlist transition; 0 = hard cut, the old concat path
+        bool kenBurns = true;
+        QString watchFolder;
+        bool watchFolderEnabled = false;
+        bool dirty = true; // a rendered loop.mp4 is not current for these items/settings
+    };
     struct Tv {
         QString name;
         QString model;
         QString descriptionUrl;
         QString controlUrl;
         bool chosen = false;
+        QString profileId; // the profile this TV shows; empty until assigned
     };
     struct Job {
         QStringList args;
@@ -232,7 +282,15 @@ private:
     struct ActiveTv {
         int tvIndex = -1;
         QString controlUrl;
+        QString profileId;
         int failures = 0;
+    };
+    struct SavedPosition {
+        double sec = 0;
+        double duration = 0;
+        qint64 size = 0;
+        qint64 mtime = 0;
+        bool has = false;
     };
     enum class State { Idle, Scanning, Ready, Working, Rendering, Rendered, Signage, Stopped, Error };
     // A clock refresh renders to a staged file beside the loop instead of
@@ -245,11 +303,24 @@ private:
     void refreshStatus();
     void refreshPreview();
     void rebuildItemsCache();
+    void rebuildProfilesCache();
     void rebuildTvsCache();
     void savePlaylist();
     QString appDir() const;
     QString outputPath() const;
+    QString outputPath(const QString &profileId) const;
     QString cacheDir() const;
+    Profile *currentProfile();
+    const Profile *currentProfile() const;
+    Profile *profileById(const QString &profileId);
+    const Profile *profileById(const QString &profileId) const;
+    QVector<Item> &currentItems();
+    void markDirty(const QString &profileId);
+    void markCurrentDirty();
+    QString uniqueProfileName(const QString &base, const QString &ignoreProfileId) const;
+    QString resolvedProfileId(const Tv &tv) const;
+    void applyTvProfileAssignments();
+    QStringList neededProfileIds() const;
     void soapCall(const QString &controlUrl, const QString &action, const QString &inner, ReplyCallback callback);
     void httpGet(const QUrl &url, ReplyCallback callback);
     void probeMime(const QUrl &url, const std::function<void(const QString &, const QString &)> &done);
@@ -258,11 +329,14 @@ private:
     void addMediaUrls(const QList<QUrl> &urls);
     void buildSegments();
     void handleJobFinished(int exitCode, QProcess::ExitStatus exitStatus);
-    void setAndPlay(const QString &controlUrl, const std::function<void(bool, int)> &done);
+    void setAndPlay(const QString &controlUrl, const QString &signageInner,
+                    const std::function<void(bool, int)> &done);
     void loadPositions();
     void savePositions();
-    double savedResumeSec();
-    void startServing(const QString &filePath, double offsetSec);
+    double savedResumeSec(const QString &profileId);
+    bool queueRender(const QStringList &profileIds);
+    void startNextProfileRender();
+    void startCasting(const QStringList &profileIds);
     void startRender();
     void runNextJob();
     void finishRender(bool ok);
@@ -270,10 +344,10 @@ private:
     QString effectiveTimeFormat(const Item &item) const;
     QString effectiveDateFormat(const Item &item) const;
     QStringList dynamicItemLines(const Item &item, const QDateTime &when, const QLocale &locale) const;
-    QStringList clockSnapshotLines(const QDateTime &when, const QLocale &locale) const;
-    bool clockDueNow(const QDateTime &now) const;
-    void startClockRefresh();
-    bool promotePendingLoop();
+    QStringList clockSnapshotLines(const QString &profileId, const QDateTime &when, const QLocale &locale) const;
+    bool clockDueNow(const QString &profileId, const QDateTime &now) const;
+    void startClockRefresh(const QString &profileId);
+    bool promotePendingLoop(const QString &profileId);
     void scheduleClockTimer();
     double itemEffectiveDuration(const Item &item) const;
     void beginSignage();
@@ -298,8 +372,6 @@ private:
     QProcess *m_process = nullptr;
     QFileSystemWatcher *m_watchWatcher = nullptr;
     QTimer *m_watchTimer = nullptr;
-    QString m_watchFolder;
-    bool m_watchFolderEnabled = false;
     enum class WatchState { Off, Watching, Empty, Unavailable };
     WatchState m_watchState = WatchState::Off;
     QString m_watchStatusText;
@@ -314,8 +386,13 @@ private:
     bool m_startingSignage = false;
 
     QString m_appDataDir;
-    QVector<Item> m_items;
-    QVariantList m_itemsCache;
+    QVector<Profile> m_profiles;
+    QVariantList m_profilesCache;
+    QString m_currentProfileId = QStringLiteral("default");
+    // The TV-to-profile assignment, keyed by each TV's description URL so
+    // it survives rescans and restarts of the app.
+    QMap<QString, QString> m_tvProfiles;
+    QVariantList m_itemsCache; // the current profile's items, as QML sees them
     QVector<Tv> m_tvs;
     QVariantList m_tvsCache;
     bool m_scanning = false;
@@ -339,21 +416,19 @@ private:
     double m_plannedDone = 0;
     QString m_ffmpegLog;
     bool m_signageAfterRender = false;
+    QStringList m_renderQueue; // profile ids still waiting for their render
+    QString m_renderProfileId; // the profile the running jobs belong to
 
     bool m_signage = false;
-    // One saved position for the signage loop (all TVs show the same loop),
-    // as an offset into the rendered loop.mp4, plus that file's fingerprint
-    // so a re-render invalidates it.
-    double m_savedSec = 0;
-    double m_savedDuration = 0;
-    qint64 m_savedSize = 0;
-    qint64 m_savedMtime = 0;
-    bool m_hasSaved = false;
-    double m_signageOffset = 0;
+    // One saved position per profile: an offset into that profile's
+    // rendered loop, plus the file's fingerprint so a re-render of that
+    // profile invalidates only its own position.
+    QMap<QString, SavedPosition> m_positions;
+    QMap<QString, double> m_signageOffsets; // this session's resume offset, per profile
+    QMap<QString, QString> m_signageInners; // SetAVTransportURI inner XML, per profile
     QString m_serverUrl;
-    QString m_signageInner;
-    QString m_signageMime;
-    QString m_signageFeatures;
+    QMap<QString, QString> m_signageMimes; // probed MIME/features per profile, for rebuilds
+    QMap<QString, QString> m_signageFeatures;
     int m_loopRevision = 0;
     QVector<int> m_startQueue;
     QVector<ActiveTv> m_active;
@@ -361,20 +436,20 @@ private:
     int m_lastCastError = 0;
     bool m_polling = false;
 
-    // What the dynamic items showed when the loop on disk was rendered, and
-    // when. A clock refresh stages a new loop beside the playing one; it
-    // becomes the served loop at the next replay (see promotePendingLoop).
-    QStringList m_clockSnapshot;
-    QDateTime m_clockRenderedAt;
+    // What each profile's dynamic items showed when its loop on disk was
+    // rendered, and when. A clock refresh stages a new loop beside the
+    // playing one; it becomes the served loop at the next replay of that
+    // profile (see promotePendingLoop). One refresh is in flight or
+    // staged at a time, so the pending snapshot and profile are single.
+    QMap<QString, QStringList> m_clockSnapshots;
+    QMap<QString, QDateTime> m_clockRenderedAts;
     QStringList m_pendingClockSnapshot;
     QDateTime m_pendingClockRenderedAt;
     bool m_pendingClockRefresh = false;
-    bool m_clockRefreshFailed = false;
+    QString m_pendingClockProfileId;
+    QStringList m_clockRefreshFailedProfiles;
 
     int m_resolutionHeight = 720;
-    double m_fadeSeconds = 1.0; // playlist transition; 0 = hard cut, the old concat path
-    bool m_kenBurns = true; // playlist-wide master switch for photo motion
-    bool m_dirty = true;
     State m_state = State::Idle;
     int m_errorCode = 0;
     QString m_errorArg;

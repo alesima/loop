@@ -38,10 +38,14 @@ const char *usageText =
     "  loop open                     Open the window (default)\n"
     "  loop check [--json]           Scan for DLNA TVs on this network\n"
     "  loop render [--json]          Render the saved playlist to a looping MP4\n"
-    "  loop play [--tv <url>] [--json]\n"
+    "  loop play [--tv <url>] [--watch-folder <path>] [--json]\n"
     "                                  Render if needed, then play on the chosen\n"
     "                                  TVs (all found TVs without --tv) and stay\n"
-    "                                  running, looping playback, until Ctrl+C\n"
+    "                                  running, looping playback, until Ctrl+C.\n"
+    "                                  With --watch-folder, files dropped in\n"
+    "                                  that folder join the playlist (and\n"
+    "                                  removed ones leave it); each change\n"
+    "                                  re-renders and replays the new loop\n"
     "  loop stop [--tv <url>] [--json]\n"
     "                                  Stop signage (on one TV with --tv,\n"
     "                                  on every found TV without)\n"
@@ -132,6 +136,9 @@ int runCli(Backend &backend, const QStringList &args) {
         std::signal(SIGINT, handleStopSignal);
         std::signal(SIGTERM, handleStopSignal);
         backend.loadPlaylist();
+        const QString watchOption = flagValue(args, "--watch-folder");
+        if (!watchOption.isEmpty())
+            backend.setWatchFolder(watchOption);
         if (!tvOption.isEmpty()) {
             backend.setTvDescriptionUrl(tvOption);
         } else if (!scanTvs()) {

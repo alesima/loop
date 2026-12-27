@@ -38,6 +38,18 @@ stream; Loop renders a playlist into a stream worth leaving on all day.
    player refuses `Seek`, so Loop re-renders the loop rotated to start
    there and plays that. A deliberate **Stop signage** forgets the position
    and the next start begins at the top.
+4. **Watch folder (optional).** Pick a folder with **Choose folder** and
+   Loop watches it: a photo or video dropped in joins the end of the
+   playlist, one deleted from the folder leaves it, and a file replaced in
+   place re-renders. Files still being copied are waited out, and manual
+   items (picker files, text slides) are never touched by the folder.
+   While signage is playing, any such change re-renders the loop and
+   replays the new version on the TVs by itself; while it is not, the
+   change just lands in the playlist for the next render. The checkbox
+   turns watching off for that folder (its items stay, as manual ones),
+   and an empty or unreadable folder is reported on its own line without
+   disturbing what is on the TVs. To take a watched file off the screens,
+   delete it from the folder.
 
 The machine running Loop is the signage host: keep it awake and Loop open
 (or `loop play` running) while the signs are up.
@@ -63,7 +75,10 @@ the TV's call — the render normalizes everything it can (see below).
 1. **Add media** and/or **Add text slide** (`Ctrl+O` / `Ctrl+T`).
 2. Optionally pick 720p or 1080p, a fade under **Transition**, and whether
    photos drift (**Ken Burns**, per photo in the list too), then
-   **Render loop**.
+   **Render loop**. The rendered loop plays as a preview in the window
+   (play/pause and scrub, muted) so text, color, and order can be checked
+   before anything reaches a TV; the preview follows the playlist, so
+   editing after a render clears it until the next render.
 3. Check the TVs to show on, press **Start signage** (or `Space`).
    **Stop signage** ends playback everywhere.
 
@@ -75,7 +90,7 @@ For scripts and agents; every command takes `--json` and exits 0 or 1.
 | --- | --- |
 | `loop check` | Scan for DLNA TVs; exit 1 when none answers |
 | `loop render` | Render the saved playlist to the looping MP4 |
-| `loop play` | Start signage and stay running (Ctrl+C stops) |
+| `loop play [--watch-folder <path>]` | Start signage and stay running (Ctrl+C stops); with a watch folder, dropped files re-render and replay by themselves |
 | `loop stop` | Stop signage on one TV (`--tv`) or every found TV |
 | `loop status` | Report playback state per TV |
 
@@ -107,6 +122,10 @@ For scripts and agents; every command takes `--json` and exits 0 or 1.
   deleted. Remove it from the list (it is marked *Missing*) or put it back.
 - **"No font was found to draw text slides."** Install a Sans font with a
   Bold face (e.g. `noto-fonts` or `ttf-dejavu`).
+- **"Watch folder is empty/unavailable: …"** The folder chosen under
+  **Watch folder** holds no supported photo or video, or cannot be read.
+  The current loop keeps playing; drop a file in, or fix the folder's
+  permissions, and watching resumes on its own.
 - **The TV stops when the loop ends.** The watchdog lives in Loop: if Loop
   (or `loop play`) is not running, nothing replays the loop. Keep the host
   awake for the whole showing.
@@ -114,7 +133,7 @@ For scripts and agents; every command takes `--json` and exits 0 or 1.
 ## Development
 
 On Arch/Omarchy everything needed is already present (`cmake`, a C++
-compiler, Qt 6 base/declarative/svg/wayland modules, `ffmpeg`):
+compiler, Qt 6 base/declarative/svg/wayland/multimedia modules, `ffmpeg`):
 
 ```bash
 ./bin/build                             # cmake into build/
@@ -125,7 +144,9 @@ cmake --install build --prefix ~/.local # install for this user (launcher)
 The logic lives in `src/backend.{h,cpp}` (playlist, ffmpeg render pipeline,
 TV discovery, DLNA playback, and the replay watchdog), `src/loopserver.*`
 (the range-serving HTTP server), and `src/portalfilepicker.*` (the portal
-file chooser, adapted from Omacut); `src/Main.qml` is layout and keys only.
+file chooser, adapted from Omacut); `src/Main.qml` and `src/Preview.qml`
+(the in-window loop player, mounted by a Loader only while a rendered loop
+is current) are layout and keys only.
 Tests drive the real window and the DLNA flow against a fake TV, serve real
 byte ranges from the loop server, and check the i18n catalogs (`en.json` is
 the source list; `da` and `pt` ship complete).

@@ -10,6 +10,7 @@
   "Add photos, videos, or a text slide to begin": "Adicione fotos, vídeos ou um slide de texto para começar",
   "Add text slide": "Adicionar slide de texto",
   "Choose at least one TV first.": "Escolha primeiro pelo menos uma TV.",
+  "Choose folder": "Escolher pasta",
   "Contacting the TV…": "Falando com a TV…",
   "Could not listen for the portal file picker response.": "Não foi possível ouvir a resposta do seletor de arquivos.",
   "Digital signage": "Sinalização digital",
@@ -26,6 +27,7 @@
   "No font was found to draw text slides.": "Nenhuma fonte encontrada para desenhar os slides de texto.",
   "No preview yet. Add media, press Render loop, and the preview will appear here.": "Sem prévia ainda. Adicione mídia, pressione Renderizar loop e a prévia aparecerá aqui.",
   "Open": "Abrir",
+  "Open Folder": "Abrir pasta",
   "Open Media Files": "Abrir arquivos de mídia",
   "Pause": "Pausar",
   "Play": "Tocar",
@@ -59,6 +61,11 @@
   "Title": "Título",
   "Up": "Cima",
   "Video": "Vídeo",
+  "Watch folder": "Pasta monitorada",
+  "Watch folder is empty: %1": "A pasta monitorada está vazia: %1",
+  "Watch folder is unavailable: %1": "A pasta monitorada está indisponível: %1",
+  "Watch folder is off: %1": "A pasta monitorada está desligada: %1",
+  "Watching %1": "Monitorando %1",
   "ffmpeg was not found. Install it to render the loop.": "O ffmpeg não foi encontrado. Instale-o para renderizar o loop.",
   "seconds": "segundos"
 }

@@ -93,6 +93,41 @@ ApplicationWindow {
                 Item { Layout.fillWidth: true }
             }
 
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 12
+
+                Label {
+                    // Sized to the text, not fixed: "Overvågningsmappe" in
+                    // Danish is wider than the Resolution column.
+                    Layout.preferredWidth: implicitWidth
+                    text: qsTr("Watch folder")
+                    font.bold: true
+                }
+                Button {
+                    objectName: "watchFolderButton"
+                    text: qsTr("Choose folder")
+                    Material.roundedScale: theme.radius
+                    focusPolicy: Qt.NoFocus
+                    onClicked: backend.chooseWatchFolder()
+                }
+                CheckBox {
+                    objectName: "watchFolderCheck"
+                    checked: backend.watchFolderEnabled
+                    enabled: backend.watchFolder !== ""
+                    focusPolicy: Qt.NoFocus
+                    onToggled: backend.setWatchFolderEnabled(checked)
+                }
+                Label {
+                    Layout.fillWidth: true
+                    visible: backend.watchStatusText !== ""
+                    text: backend.watchStatusText
+                    color: backend.watchFolderProblem ? (theme.colors.red || theme.foreground)
+                                                      : (theme.colors.muted || theme.foreground)
+                    elide: Text.ElideRight
+                }
+            }
+
             ListView {
                 id: playlistView
                 objectName: "playlistView"

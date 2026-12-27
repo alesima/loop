@@ -30,6 +30,18 @@ stream; Loop renders a playlist into a stream worth leaving on all day.
    player refuses `Seek`, so Loop re-renders the loop rotated to start
    there and plays that. A deliberate **Stop signage** forgets the position
    and the next start begins at the top.
+4. **Watch folder (optional).** Pick a folder with **Choose folder** and
+   Loop watches it: a photo or video dropped in joins the end of the
+   playlist, one deleted from the folder leaves it, and a file replaced in
+   place re-renders. Files still being copied are waited out, and manual
+   items (picker files, text slides) are never touched by the folder.
+   While signage is playing, any such change re-renders the loop and
+   replays the new version on the TVs by itself; while it is not, the
+   change just lands in the playlist for the next render. The checkbox
+   turns watching off for that folder (its items stay, as manual ones),
+   and an empty or unreadable folder is reported on its own line without
+   disturbing what is on the TVs. To take a watched file off the screens,
+   delete it from the folder.
 
 The machine running Loop is the signage host: keep it awake and Loop open
 (or `loop play` running) while the signs are up.
@@ -69,7 +81,7 @@ For scripts and agents; every command takes `--json` and exits 0 or 1.
 | --- | --- |
 | `loop check` | Scan for DLNA TVs; exit 1 when none answers |
 | `loop render` | Render the saved playlist to the looping MP4 |
-| `loop play` | Start signage and stay running (Ctrl+C stops) |
+| `loop play [--watch-folder <path>]` | Start signage and stay running (Ctrl+C stops); with a watch folder, dropped files re-render and replay by themselves |
 | `loop stop` | Stop signage on one TV (`--tv`) or every found TV |
 | `loop status` | Report playback state per TV |
 
@@ -101,6 +113,10 @@ For scripts and agents; every command takes `--json` and exits 0 or 1.
   deleted. Remove it from the list (it is marked *Missing*) or put it back.
 - **"No font was found to draw text slides."** Install a Sans font with a
   Bold face (e.g. `noto-fonts` or `ttf-dejavu`).
+- **"Watch folder is empty/unavailable: …"** The folder chosen under
+  **Watch folder** holds no supported photo or video, or cannot be read.
+  The current loop keeps playing; drop a file in, or fix the folder's
+  permissions, and watching resumes on its own.
 - **The TV stops when the loop ends.** The watchdog lives in Loop: if Loop
   (or `loop play`) is not running, nothing replays the loop. Keep the host
   awake for the whole showing.

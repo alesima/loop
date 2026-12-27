@@ -228,6 +228,39 @@ ApplicationWindow {
                 }
             }
 
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 12
+
+                Label {
+                    Layout.preferredWidth: implicitWidth
+                    text: qsTr("Background track")
+                    font.bold: true
+                }
+                Button {
+                    objectName: "backgroundTrackButton"
+                    text: qsTr("Choose track")
+                    Material.roundedScale: theme.radius
+                    focusPolicy: Qt.NoFocus
+                    onClicked: backend.chooseBackgroundTrack()
+                }
+                Label {
+                    objectName: "backgroundTrackLabel"
+                    Layout.fillWidth: true
+                    text: backend.backgroundTrack !== "" ? backend.backgroundTrack : qsTr("No track")
+                    color: theme.colors.muted || theme.foreground
+                    elide: Text.ElideRight
+                }
+                Button {
+                    objectName: "clearBackgroundTrackButton"
+                    text: qsTr("Remove")
+                    visible: backend.backgroundTrack !== ""
+                    Material.roundedScale: theme.radius
+                    focusPolicy: Qt.NoFocus
+                    onClicked: backend.setBackgroundTrack("")
+                }
+            }
+
             ListView {
                 id: playlistView
                 objectName: "playlistView"
@@ -450,6 +483,31 @@ ApplicationWindow {
                         Layout.fillWidth: true
                         text: modelData.model !== "" ? modelData.name + " (" + modelData.model + ")" : modelData.name
                         elide: Text.ElideRight
+                    }
+                    Label {
+                        text: qsTr("Volume")
+                        color: theme.colors.muted || theme.foreground
+                    }
+                    Slider {
+                        objectName: "tvVolumeSlider"
+                        Layout.preferredWidth: 110
+                        from: 0
+                        to: 100
+                        // -1 is "this TV has not told us yet": park the
+                        // slider in the middle, disabled, until it does.
+                        value: modelData.volume >= 0 ? modelData.volume : 50
+                        enabled: modelData.volume >= 0
+                        focusPolicy: Qt.NoFocus
+                        onMoved: backend.setTvVolume(index, Math.round(value))
+                    }
+                    CheckBox {
+                        objectName: "tvMuteCheck"
+                        text: qsTr("Mute")
+                        checked: modelData.muted
+                        enabled: modelData.volume >= 0
+                        Material.roundedScale: theme.radius
+                        focusPolicy: Qt.NoFocus
+                        onToggled: backend.setTvMuted(index, checked)
                     }
                     ComboBox {
                         objectName: "tvProfileCombo"

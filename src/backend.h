@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QByteArray>
+#include <QMap>
 #include <QObject>
 #include <QProcess>
 #include <QString>
@@ -12,6 +13,7 @@
 
 class FilePicker;
 class LoopServer;
+class QFileSystemWatcher;
 class QNetworkAccessManager;
 class QNetworkReply;
 class QProcess;
@@ -33,13 +35,20 @@ class Backend : public QObject {
     Q_PROPERTY(QString serverUrl READ serverUrl NOTIFY serverChanged)
     Q_PROPERTY(int resolutionHeight READ resolutionHeight WRITE setResolutionHeight NOTIFY resolutionChanged)
     Q_PROPERTY(QString statusText READ statusText NOTIFY statusChanged)
+    Q_PROPERTY(QString watchFolder READ watchFolder NOTIFY watchFolderChanged)
+    Q_PROPERTY(bool watchFolderEnabled READ watchFolderEnabled WRITE setWatchFolderEnabled NOTIFY watchFolderChanged)
+    Q_PROPERTY(QString watchStatusText READ watchStatusText NOTIFY watchFolderChanged)
+    Q_PROPERTY(bool watchFolderProblem READ watchFolderProblem NOTIFY watchFolderChanged)
 
 public:
     explicit Backend(FilePicker *picker = nullptr, const QString &appDataDir = {}, QObject *parent = nullptr);
 
     void start();
     void loadPlaylist();
-    void retranslate() { refreshStatus(); }
+    void retranslate() {
+        refreshStatus();
+        refreshWatchStatus();
+    }
 
     QVariantList items() const { return m_itemsCache; }
     QVariantList tvs() const { return m_tvsCache; }
@@ -50,8 +59,13 @@ public:
     bool signageActive() const { return m_signage; }
     QString serverUrl() const { return m_serverUrl; }
     int resolutionHeight() const { return m_resolutionHeight; }
-    void setResolutionHeight(int height);
+    Q_INVOKABLE void setResolutionHeight(int height);
     QString statusText() const { return m_statusText; }
+    QString watchFolder() const { return m_watchFolder; }
+    bool watchFolderEnabled() const { return m_watchFolderEnabled; }
+    Q_INVOKABLE void setWatchFolderEnabled(bool enabled);
+    QString watchStatusText() const { return m_watchStatusText; }
+    bool watchFolderProblem() const { return m_watchProblem; }
 
     void setTvDescriptionUrl(const QString &url);
     QString renderedPath() const { return outputPath(); }
@@ -73,9 +87,27 @@ public:
     Q_INVOKABLE void startSignage();
     Q_INVOKABLE void stopSignage();
     Q_INVOKABLE void setMonitoring(bool active);
+    Q_INVOKABLE void chooseWatchFolder();
+    Q_INVOKABLE void setWatchFolder(const QString &path);
 
     // Pure helpers, tested without any device or running ffmpeg.
     static QString kindForPath(const QString &path);
+
+    // The file-to-item mapping of the watch folder, without a filesystem: a
+    // folder-owned item whose file is gone leaves, a supported file that is
+    // not in the playlist yet joins at the end, and a file that is already
+    // in the playlist by hand is adopted, so its later removal leaves too.
+    struct WatchRef {
+        QString path;
+        bool fromWatch = false;
+    };
+    struct WatchPlan {
+        QStringList removePaths;
+        QStringList addPaths;
+        QStringList adoptPaths;
+    };
+    static QStringList supportedWatchPaths(const QStringList &paths);
+    static WatchPlan watchPlan(const QVector<WatchRef> &current, const QStringList &presentPaths);
     static QStringList probeArgs(const QString &path);
     static QStringList imageSegmentArgs(const QString &path, const QString &out, int duration, int w, int h);
     static QStringList videoSegmentArgs(const QString &path, const QString &out, int durationCap, int w, int h,
@@ -110,6 +142,7 @@ signals:
     void serverChanged();
     void resolutionChanged();
     void statusChanged();
+    void watchFolderChanged();
     void scanFinished();
     void renderFinished(bool ok);
     void signageFinished(bool ok);
@@ -123,6 +156,7 @@ private:
         int duration = 8; // seconds; 0 = whole video
         double probed = 0;
         bool hasAudio = false;
+        bool fromWatch = false; // the watch folder owns this item: its removal leaves the playlist
     };
     struct Tv {
         QString name;
@@ -174,6 +208,11 @@ private:
     void playOnTv(const ActiveTv &tv);
     void pollSignage();
     void updatePollTimer();
+    void refreshWatchStatus();
+    void configureWatchWatcher();
+    void syncWatchFolder();
+    void maybeAutoRefresh(bool changed);
+    void schedulePendingWatchSync();
 
     FilePicker *m_picker = nullptr;
     LoopServer *m_server = nullptr;
@@ -182,6 +221,22 @@ private:
     QTimer *m_ssdpTimer = nullptr;
     QTimer *m_poll = nullptr;
     QProcess *m_process = nullptr;
+    QFileSystemWatcher *m_watchWatcher = nullptr;
+    QTimer *m_watchTimer = nullptr;
+    QString m_watchFolder;
+    bool m_watchFolderEnabled = false;
+    enum class WatchState { Off, Watching, Empty, Unavailable };
+    WatchState m_watchState = WatchState::Off;
+    QString m_watchStatusText;
+    bool m_watchProblem = false;
+    // File signatures (size and mtime) from the previous scan and from the
+    // last applied sync: a file still changing between two scans is still
+    // being copied, so nothing is applied until it settles.
+    QMap<QString, QString> m_watchSeen;
+    QMap<QString, QString> m_watchApplied;
+    bool m_watchSyncPending = false;
+    bool m_watchRefreshAfterRender = false;
+    bool m_startingSignage = false;
 
     QString m_appDataDir;
     QVector<Item> m_items;

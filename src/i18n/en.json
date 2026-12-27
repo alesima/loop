@@ -10,6 +10,7 @@
   "Add photos, videos, or a text slide to begin": "Add photos, videos, or a text slide to begin",
   "Add text slide": "Add text slide",
   "Choose at least one TV first.": "Choose at least one TV first.",
+  "Choose folder": "Choose folder",
   "Contacting the TV…": "Contacting the TV…",
   "Could not listen for the portal file picker response.": "Could not listen for the portal file picker response.",
   "Digital signage": "Digital signage",
@@ -25,6 +26,7 @@
   "None of those files is a supported image or video.": "None of those files is a supported image or video.",
   "No font was found to draw text slides.": "No font was found to draw text slides.",
   "Open": "Open",
+  "Open Folder": "Open Folder",
   "Open Media Files": "Open Media Files",
   "Playlist ready. Render the loop.": "Playlist ready. Render the loop.",
   "Quit": "Quit",
@@ -56,6 +58,11 @@
   "Title": "Title",
   "Up": "Up",
   "Video": "Video",
+  "Watch folder": "Watch folder",
+  "Watch folder is empty: %1": "Watch folder is empty: %1",
+  "Watch folder is unavailable: %1": "Watch folder is unavailable: %1",
+  "Watch folder is off: %1": "Watch folder is off: %1",
+  "Watching %1": "Watching %1",
   "ffmpeg was not found. Install it to render the loop.": "ffmpeg was not found. Install it to render the loop.",
   "seconds": "seconds"
 }

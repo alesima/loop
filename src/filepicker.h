@@ -15,8 +15,10 @@ public:
     ~FilePicker() override = default;
 
     virtual void openMedia() = 0;
+    virtual void openFolder() {}
 
 signals:
     void mediaSelected(const QList<QUrl> &urls);
+    void folderSelected(const QString &path);
     void failed(const QString &message);
 };

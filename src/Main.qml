@@ -19,10 +19,24 @@ ApplicationWindow {
     Material.foreground: theme.foreground
 
     readonly property bool rightToLeft: Qt.application.layoutDirection === Qt.RightToLeft
+    readonly property var fadeOptions: [0, 0.5, 1, 2]
     // The preview and its empty state share one slot in the layout, so the
     // window does not jump when a render lands.
     readonly property int previewHeight: Math.min(200, Math.max(120, Math.round(height / 4)))
     property int selectedIndex: -1
+
+    function fadeOptionIndex(seconds) {
+        let best = 0;
+        let bestDelta = Number.MAX_VALUE;
+        for (let i = 0; i < fadeOptions.length; ++i) {
+            const delta = Math.abs(fadeOptions[i] - seconds);
+            if (delta < bestDelta) {
+                best = i;
+                bestDelta = delta;
+            }
+        }
+        return best;
+    }
     // Single-key shortcuts give way while the slide dialog is open, or typing
     // in its fields would fire them.
     readonly property bool typing: slideDialog.opened
@@ -89,6 +103,34 @@ ApplicationWindow {
                     Material.roundedScale: theme.radius
                     focusPolicy: Qt.NoFocus
                     onActivated: index => backend.setResolutionHeight(index === 1 ? 1080 : 720)
+                }
+                Item { Layout.fillWidth: true }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 12
+
+                Label {
+                    Layout.preferredWidth: 110
+                    text: qsTr("Transition")
+                    font.bold: true
+                }
+                ComboBox {
+                    objectName: "fadeCombo"
+                    model: [qsTr("Off"), qsTr("%1s").arg(0.5), qsTr("%1s").arg(1), qsTr("%1s").arg(2)]
+                    currentIndex: win.fadeOptionIndex(backend.fadeSeconds)
+                    Material.roundedScale: theme.radius
+                    focusPolicy: Qt.NoFocus
+                    onActivated: index => backend.fadeSeconds = win.fadeOptions[index]
+                }
+                CheckBox {
+                    objectName: "kenBurnsCheck"
+                    text: qsTr("Ken Burns")
+                    checked: backend.kenBurns
+                    Material.roundedScale: theme.radius
+                    focusPolicy: Qt.NoFocus
+                    onToggled: backend.kenBurns = checked
                 }
                 Item { Layout.fillWidth: true }
             }
@@ -178,6 +220,24 @@ ApplicationWindow {
                         Label {
                             text: modelData.duration > 0 ? qsTr("%1s").arg(modelData.duration) : qsTr("Full length")
                             color: theme.colors.muted || theme.foreground
+                        }
+                        CheckBox {
+                            objectName: "itemKenBurnsCheck"
+                            visible: modelData.kind === "image"
+                            text: qsTr("Ken Burns")
+                            checked: modelData.kenBurns
+                            opacity: backend.kenBurns ? 1 : 0.45
+                            Material.roundedScale: theme.radius
+                            focusPolicy: Qt.NoFocus
+                            onToggled: backend.setItemKenBurns(index, checked)
+                        }
+                        Button {
+                            objectName: "itemKenBurnsDirectionButton"
+                            visible: modelData.kind === "image" && modelData.kenBurns
+                            text: modelData.kenBurnsDirection === "out" ? qsTr("Zoom out") : modelData.kenBurnsDirection === "left" ? qsTr("Pan left") : modelData.kenBurnsDirection === "right" ? qsTr("Pan right") : qsTr("Zoom in")
+                            Material.roundedScale: theme.radius
+                            focusPolicy: Qt.NoFocus
+                            onClicked: backend.cycleItemKenBurnsDirection(index)
                         }
                         Button {
                             text: qsTr("Up")

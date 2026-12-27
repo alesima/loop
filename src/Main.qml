@@ -1,0 +1,409 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Controls.Material
+import QtQuick.Layouts
+
+ApplicationWindow {
+    id: win
+    width: 760
+    height: 640
+    minimumWidth: 620
+    minimumHeight: 520
+    visible: true
+    title: "Loop"
+    color: theme.background
+
+    Material.theme: theme.light ? Material.Light : Material.Dark
+    Material.accent: theme.accent
+    Material.background: theme.background
+    Material.foreground: theme.foreground
+
+    readonly property bool rightToLeft: Qt.application.layoutDirection === Qt.RightToLeft
+    property int selectedIndex: -1
+    // Single-key shortcuts give way while the slide dialog is open, or typing
+    // in its fields would fire them.
+    readonly property bool typing: slideDialog.opened
+
+    onActiveChanged: backend.setMonitoring(active)
+
+    Shortcut { sequence: "?"; enabled: !win.typing; onActivated: help.opened ? help.close() : help.open() }
+    Shortcut { sequence: "Q"; enabled: !win.typing; onActivated: Qt.quit() }
+    Shortcut {
+        sequence: "Space"
+        enabled: !win.typing
+        onActivated: backend.signageActive ? backend.stopSignage() : backend.startSignage()
+    }
+    Shortcut { sequence: "Ctrl+O"; onActivated: backend.addMedia() }
+    Shortcut { sequence: "Ctrl+T"; enabled: !win.typing; onActivated: slideDialog.open() }
+    Shortcut { sequence: "Ctrl+R"; onActivated: backend.scan() }
+    Shortcut {
+        sequence: "Delete"
+        enabled: !win.typing && win.selectedIndex >= 0 && win.selectedIndex < backend.items.length
+        onActivated: {
+            backend.removeItem(win.selectedIndex);
+            if (win.selectedIndex >= backend.items.length)
+                win.selectedIndex = backend.items.length - 1;
+        }
+    }
+
+    Item {
+        anchors.fill: parent
+        LayoutMirroring.enabled: win.rightToLeft
+        LayoutMirroring.childrenInherit: true
+
+        ColumnLayout {
+            anchors.fill: parent
+            anchors.margins: 24
+            spacing: 14
+
+            Label {
+                text: qsTr("Digital signage")
+                font.pixelSize: 28
+                font.bold: true
+            }
+
+            Label {
+                objectName: "status"
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                text: backend.statusText
+                color: theme.colors.muted || theme.foreground
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 12
+
+                Label {
+                    Layout.preferredWidth: 110
+                    text: qsTr("Resolution")
+                    font.bold: true
+                }
+                ComboBox {
+                    objectName: "resolutionCombo"
+                    model: [qsTr("720p"), qsTr("1080p")]
+                    currentIndex: backend.resolutionHeight >= 1080 ? 1 : 0
+                    Material.roundedScale: theme.radius
+                    focusPolicy: Qt.NoFocus
+                    onActivated: index => backend.setResolutionHeight(index === 1 ? 1080 : 720)
+                }
+                Item { Layout.fillWidth: true }
+            }
+
+            ListView {
+                id: playlistView
+                objectName: "playlistView"
+                visible: backend.items.length > 0
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                Layout.minimumHeight: 120
+                clip: true
+                model: backend.items
+                spacing: 2
+                delegate: Rectangle {
+                    required property int index
+                    required property var modelData
+                    width: ListView.view.width
+                    height: 52
+                    radius: Math.min(4, theme.radius)
+                    color: ListView.isCurrentItem ? theme.colors.selection : "transparent"
+
+                    MouseArea {
+                        anchors.fill: parent
+                        onClicked: {
+                            playlistView.currentIndex = index;
+                            win.selectedIndex = index;
+                        }
+                    }
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: 10
+                        anchors.rightMargin: 6
+                        spacing: 10
+
+                        Label {
+                            Layout.preferredWidth: 52
+                            text: modelData.kind === "image" ? qsTr("Image") : modelData.kind === "video" ? qsTr("Video") : qsTr("Text")
+                            color: theme.colors.muted || theme.foreground
+                            font.pixelSize: 12
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            text: modelData.title
+                            elide: Text.ElideRight
+                        }
+                        Label {
+                            visible: modelData.missing
+                            text: qsTr("Missing")
+                            color: theme.colors.red || theme.foreground
+                        }
+                        Label {
+                            text: modelData.duration > 0 ? qsTr("%1s").arg(modelData.duration) : qsTr("Full length")
+                            color: theme.colors.muted || theme.foreground
+                        }
+                        Button {
+                            text: qsTr("Up")
+                            Material.roundedScale: theme.radius
+                            focusPolicy: Qt.NoFocus
+                            onClicked: backend.moveItem(index, -1)
+                        }
+                        Button {
+                            text: qsTr("Down")
+                            Material.roundedScale: theme.radius
+                            focusPolicy: Qt.NoFocus
+                            onClicked: backend.moveItem(index, 1)
+                        }
+                        Button {
+                            text: qsTr("Remove")
+                            Material.roundedScale: theme.radius
+                            focusPolicy: Qt.NoFocus
+                            onClicked: backend.removeItem(index)
+                        }
+                    }
+                }
+            }
+
+            Label {
+                visible: backend.items.length === 0
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                horizontalAlignment: Text.AlignHCenter
+                verticalAlignment: Text.AlignVCenter
+                wrapMode: Text.Wrap
+                text: qsTr("Add photos, videos, or a text slide to begin")
+                color: theme.colors.muted || theme.foreground
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 12
+
+                Button {
+                    objectName: "addMediaButton"
+                    text: qsTr("Add media")
+                    Material.roundedScale: theme.radius
+                    focusPolicy: Qt.NoFocus
+                    onClicked: backend.addMedia()
+                }
+                Button {
+                    objectName: "addTextButton"
+                    text: qsTr("Add text slide")
+                    Material.roundedScale: theme.radius
+                    focusPolicy: Qt.NoFocus
+                    onClicked: slideDialog.open()
+                }
+                Button {
+                    objectName: "renderButton"
+                    text: qsTr("Render loop")
+                    Material.roundedScale: theme.radius
+                    focusPolicy: Qt.NoFocus
+                    enabled: backend.items.length > 0 && !backend.rendering && !backend.signageActive
+                    onClicked: backend.render()
+                }
+                ProgressBar {
+                    Layout.fillWidth: true
+                    visible: backend.rendering
+                    value: backend.renderProgress
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 12
+
+                Label {
+                    text: qsTr("TVs")
+                    font.bold: true
+                }
+                Label {
+                    Layout.fillWidth: true
+                    visible: backend.tvs.length === 0
+                    text: qsTr("No TVs found yet. Press Scan.")
+                    color: theme.colors.muted || theme.foreground
+                    elide: Text.ElideRight
+                }
+                Button {
+                    objectName: "scanButton"
+                    text: qsTr("Scan")
+                    Material.roundedScale: theme.radius
+                    focusPolicy: Qt.NoFocus
+                    enabled: !backend.scanning
+                    onClicked: backend.scan()
+                }
+            }
+
+            ListView {
+                objectName: "tvView"
+                visible: backend.tvs.length > 0
+                Layout.fillWidth: true
+                Layout.preferredHeight: 96
+                clip: true
+                model: backend.tvs
+                spacing: 2
+                delegate: RowLayout {
+                    required property int index
+                    required property var modelData
+                    width: ListView.view.width
+                    spacing: 10
+
+                    CheckBox {
+                        checked: modelData.chosen
+                        focusPolicy: Qt.NoFocus
+                        onToggled: backend.setTvChosen(index, checked)
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        text: modelData.model !== "" ? modelData.name + " (" + modelData.model + ")" : modelData.name
+                        elide: Text.ElideRight
+                    }
+                }
+            }
+
+            Label {
+                Layout.fillWidth: true
+                visible: backend.serverUrl !== ""
+                text: qsTr("Serving %1").arg(backend.serverUrl)
+                color: theme.colors.muted || theme.foreground
+                elide: Text.ElideRight
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 12
+
+                Button {
+                    id: startButton
+                    objectName: "startButton"
+                    text: qsTr("Start signage")
+                    highlighted: true
+                    Material.roundedScale: theme.radius
+                    focusPolicy: Qt.NoFocus
+                    enabled: backend.chosenCount > 0 && !backend.signageActive && !backend.rendering
+                    onClicked: backend.startSignage()
+                    contentItem: Label {
+                        text: startButton.text
+                        font: startButton.font
+                        color: startButton.enabled ? theme.accentForeground : (theme.colors.muted || theme.foreground)
+                        horizontalAlignment: Text.AlignHCenter
+                        verticalAlignment: Text.AlignVCenter
+                    }
+                }
+                Button {
+                    objectName: "stopButton"
+                    text: qsTr("Stop signage")
+                    Material.roundedScale: theme.radius
+                    focusPolicy: Qt.NoFocus
+                    enabled: backend.signageActive
+                    onClicked: backend.stopSignage()
+                }
+                Item { Layout.fillWidth: true }
+            }
+        }
+    }
+
+    Dialog {
+        id: slideDialog
+        objectName: "slideDialog"
+        anchors.centerIn: Overlay.overlay
+        modal: true
+        focus: true
+        title: qsTr("Text slide")
+        Material.roundedScale: theme.radius
+        background: Rectangle {
+            color: theme.background
+            border.color: theme.colors.selection
+            radius: theme.radius
+        }
+        standardButtons: Dialog.Ok | Dialog.Cancel
+        onOpened: {
+            slideTitleField.text = "";
+            slideBodyField.text = "";
+            slideDurationSpin.value = 8;
+            slideTitleField.forceActiveFocus();
+        }
+        onAccepted: backend.addTextSlide(slideTitleField.text, slideBodyField.text, slideDurationSpin.value)
+
+        ColumnLayout {
+            implicitWidth: 420
+            spacing: 12
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            TextField {
+                id: slideTitleField
+                objectName: "slideTitleField"
+                Layout.fillWidth: true
+                placeholderText: qsTr("Title")
+                Material.roundedScale: theme.radius
+            }
+            TextArea {
+                id: slideBodyField
+                objectName: "slideBodyField"
+                Layout.fillWidth: true
+                Layout.preferredHeight: 76
+                placeholderText: qsTr("Message")
+                Material.roundedScale: theme.radius
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 12
+
+                Label { text: qsTr("Duration") }
+                SpinBox {
+                    id: slideDurationSpin
+                    objectName: "slideDurationSpin"
+                    from: 2
+                    to: 600
+                    value: 8
+                    Material.roundedScale: theme.radius
+                }
+                Label { text: qsTr("seconds") }
+                Item { Layout.fillWidth: true }
+            }
+        }
+    }
+
+    Popup {
+        id: help
+        objectName: "help"
+        anchors.centerIn: Overlay.overlay
+        modal: true
+        focus: true
+        padding: 24
+        background: Rectangle {
+            color: theme.background
+            border.color: theme.colors.selection
+            radius: theme.radius
+        }
+
+        ColumnLayout {
+            spacing: 8
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            Repeater {
+                model: [
+                    { keys: "Space", action: qsTr("Start or stop signage") },
+                    { keys: "Ctrl+O", action: qsTr("Add media") },
+                    { keys: "Ctrl+T", action: qsTr("Add a text slide") },
+                    { keys: "Delete", action: qsTr("Remove the selected item") },
+                    { keys: "Ctrl+R", action: qsTr("Scan for TVs") },
+                    { keys: "?", action: qsTr("Show or hide the shortcuts") },
+                    { keys: "Q", action: qsTr("Quit") }
+                ]
+                delegate: RowLayout {
+                    required property var modelData
+                    spacing: 24
+
+                    Label {
+                        Layout.preferredWidth: 72
+                        text: modelData.keys
+                        color: theme.accent
+                        font.bold: true
+                    }
+                    Label { text: modelData.action }
+                }
+            }
+        }
+    }
+}

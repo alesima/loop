@@ -1,0 +1,1213 @@
+#include "backend.h"
+
+#include <QDateTime>
+#include <algorithm>
+#include <memory>
+#include <QDir>
+#include <QDirIterator>
+#include <QFile>
+#include <QFileInfo>
+#include <QHostAddress>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QNetworkAccessManager>
+#include <QNetworkDatagram>
+#include <QNetworkInterface>
+#include <QNetworkReply>
+#include <QNetworkRequest>
+#include <QProcess>
+#include <QRegularExpression>
+#include <QSaveFile>
+#include <QStandardPaths>
+#include <QTimer>
+#include <QUdpSocket>
+#include <QXmlStreamReader>
+
+#include "filepicker.h"
+#include "loopserver.h"
+
+namespace {
+
+QString xmlEscape(const QString &text) {
+    QString escaped = text;
+    escaped.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+        .replace('"', "&quot;").replace('\'', "&apos;");
+    return escaped;
+}
+
+QString tagText(const QByteArray &xml, const QString &tag) {
+    // The description documents Loop reads are small and flat enough that a
+    // targeted search beats a full parse, and stays forgiving of the extra
+    // elements each maker adds.
+    static const QRegularExpression pattern(R"(<TAG>([^<]*)</TAG>)");
+    const QString expression = QString(pattern.pattern()).replace("TAG", tag);
+    const auto match = QRegularExpression(expression).match(QString::fromUtf8(xml));
+    return match.hasMatch() ? match.captured(1) : QString();
+}
+
+QString filterEscape(const QString &path) {
+    QString escaped = path;
+    escaped.replace('\\', "/").replace(':', "\\:").replace('\'', "\\'");
+    return escaped;
+}
+
+QString videoFilterChain(int w, int h) {
+    return "scale=" + QString::number(w) + ':' + QString::number(h)
+           + ":force_original_aspect_ratio=decrease,pad=" + QString::number(w) + ':' + QString::number(h)
+           + ":(ow-iw)/2:(oh-ih)/2,fps=30,format=yuv420p";
+}
+
+bool suffixIn(const QString &path, const QStringList &suffixes) {
+    return suffixes.contains(QFileInfo(path).suffix().toLower());
+}
+
+} // namespace
+
+Backend::Backend(FilePicker *picker, const QString &appDataDir, QObject *parent)
+    : QObject(parent), m_picker(picker), m_appDataDir(appDataDir) {
+    m_net = new QNetworkAccessManager(this);
+    m_ssdp = new QUdpSocket(this);
+    m_ssdpTimer = new QTimer(this);
+    m_ssdpTimer->setSingleShot(true);
+    m_poll = new QTimer(this);
+    m_poll->setInterval(5000);
+    connect(m_poll, &QTimer::timeout, this, [this] { pollSignage(); });
+    m_server = new LoopServer(this);
+    m_process = new QProcess(this);
+    connect(m_process, &QProcess::finished, this,
+            [this](int code, QProcess::ExitStatus status) { handleJobFinished(code, status); });
+    connect(m_process, &QProcess::readyReadStandardError, this, [this] {
+        m_ffmpegLog += QString::fromUtf8(m_process->readAllStandardError());
+        if (m_ffmpegLog.size() > 65536)
+            m_ffmpegLog = m_ffmpegLog.right(32768);
+        if (m_jobIndex < m_jobs.size() && m_plannedTotal > 0) {
+            static const QRegularExpression timePattern(R"(time=(\d+):(\d+):([\d.]+))");
+            double elapsed = -1;
+            auto it = timePattern.globalMatch(m_ffmpegLog);
+            while (it.hasNext()) {
+                const auto match = it.next();
+                elapsed = match.captured(1).toDouble() * 3600 + match.captured(2).toDouble() * 60
+                          + match.captured(3).toDouble();
+            }
+            if (elapsed >= 0) {
+                const double span = m_jobs.at(m_jobIndex).span;
+                const double value = (m_plannedDone + qMin(elapsed, span)) / m_plannedTotal;
+                if (qAbs(value - m_renderProgress) > 0.001) {
+                    m_renderProgress = value;
+                    emit renderProgressChanged();
+                }
+            }
+        }
+    });
+    if (m_picker) {
+        connect(m_picker, &FilePicker::mediaSelected, this, [this](const QList<QUrl> &urls) {
+            addMediaUrls(urls);
+        });
+        connect(m_picker, &FilePicker::failed, this,
+                [this](const QString &) { setState(State::Error, 0); });
+    }
+    connect(m_ssdpTimer, &QTimer::timeout, this, [this] {
+        m_scanIsSsdpPhase = false;
+        const QString local = lanIpv4();
+        if (!local.isEmpty()) {
+            const QString base = local.left(local.lastIndexOf('.') + 1);
+            QFile arp(QStringLiteral("/proc/net/arp"));
+            if (arp.open(QIODevice::ReadOnly)) {
+                const QStringList lines = QString::fromUtf8(arp.readAll()).split('\n');
+                for (const QString &line : lines.mid(1)) {
+                    const QString neighbour = line.simplified().split(' ').value(0);
+                    if (neighbour.startsWith(base) && neighbour != local && !m_scanQueue.contains(neighbour))
+                        m_scanQueue.append(neighbour);
+                }
+            }
+            for (int i = 1; i < 255; ++i) {
+                const QString host = base + QString::number(i);
+                if (host != local && !m_scanQueue.contains(host))
+                    m_scanQueue.append(host);
+            }
+        }
+        probeHosts();
+    });
+    connect(m_ssdp, &QUdpSocket::readyRead, this, [this] {
+        if (!m_scanIsSsdpPhase)
+            return;
+        while (m_ssdp->hasPendingDatagrams()) {
+            const QString response = QString::fromUtf8(m_ssdp->receiveDatagram().data());
+            static const QRegularExpression location(R"([Ll]ocation:\s*([^\r\n]+))");
+            const auto match = location.match(response);
+            if (!match.hasMatch())
+                continue;
+            const QUrl url(match.captured(1).trimmed());
+            if (m_foundDescriptions.contains(url.toString()))
+                continue;
+            m_foundDescriptions.append(url.toString());
+            fetchDescription(url, [this, url](bool ok, const QString &name, const QString &model,
+                                              const QString &control) {
+                if (ok && m_scanning) {
+                    m_scanResults.append(Tv{name, model, url.toString(), control, true});
+                    rebuildTvsCache();
+                }
+            });
+        }
+    });
+    refreshStatus();
+}
+
+void Backend::start() {
+    loadPlaylist();
+    scan();
+}
+
+// --- state and status -------------------------------------------------------
+
+void Backend::setState(State state, int errorCode, const QString &errorArg) {
+    m_state = state;
+    m_errorCode = errorCode;
+    m_errorArg = errorArg;
+    refreshStatus();
+    updatePollTimer();
+}
+
+void Backend::refreshStatus() {
+    QString text;
+    switch (m_state) {
+    case State::Idle:
+        text = m_items.isEmpty() ? tr("Add media, then render the loop.") : tr("Playlist ready. Render the loop.");
+        break;
+    case State::Scanning:
+        text = tr("Scanning for TVs…");
+        break;
+    case State::Ready:
+        text = m_tvs.isEmpty() ? tr("No TV found on this network.")
+                               : tr("Found %1 TV(s).").arg(m_tvs.size());
+        break;
+    case State::Working:
+        text = tr("Contacting the TV…");
+        break;
+    case State::Rendering:
+        text = tr("Rendering the loop…");
+        break;
+    case State::Rendered:
+        text = tr("Rendered. Press Start signage.");
+        break;
+    case State::Signage:
+        text = tr("Signage playing.");
+        break;
+    case State::Stopped:
+        text = tr("Stopped.");
+        break;
+    case State::Error:
+        if (m_errorCode > 0)
+            text = tr("The TV returned error %1.").arg(m_errorCode);
+        else if (m_errorCode == -4)
+            text = tr("ffmpeg was not found. Install it to render the loop.");
+        else if (m_errorCode == -5)
+            text = tr("Add at least one item first.");
+        else if (m_errorCode == -6)
+            text = tr("No font was found to draw text slides.");
+        else if (m_errorCode == -7)
+            text = tr("Choose at least one TV first.");
+        else if (m_errorCode == -8)
+            text = tr("A playlist file is missing: %1").arg(m_errorArg);
+        else if (m_errorCode == -9)
+            text = tr("The file picker is unavailable.");
+        else if (m_errorCode == -10)
+            text = tr("None of those files is a supported image or video.");
+        else if (m_errorCode == -11)
+            text = tr("Rendering failed. Check the files can be read by ffmpeg.");
+        else
+            text = tr("Something went wrong. Check that the TV is on and on the same network.");
+        break;
+    }
+    if (text != m_statusText) {
+        m_statusText = text;
+        emit statusChanged();
+    }
+}
+
+void Backend::updatePollTimer() {
+    if (m_monitoring && m_signage) {
+        if (!m_poll->isActive())
+            m_poll->start();
+    } else {
+        m_poll->stop();
+    }
+}
+
+void Backend::setMonitoring(bool active) {
+    m_monitoring = active;
+    updatePollTimer();
+}
+
+void Backend::setResolutionHeight(int height) {
+    const int clamped = height > 720 ? 1080 : 720;
+    if (clamped == m_resolutionHeight)
+        return;
+    m_resolutionHeight = clamped;
+    m_dirty = true;
+    emit resolutionChanged();
+}
+
+// --- playlist -----------------------------------------------------------------
+
+QString Backend::appDir() const {
+    if (!m_appDataDir.isEmpty())
+        return m_appDataDir;
+    return QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+}
+
+QString Backend::outputPath() const {
+    return appDir() + "/loop.mp4";
+}
+
+QString Backend::cacheDir() const {
+    return appDir() + "/render";
+}
+
+void Backend::loadPlaylist() {
+    QDir().mkpath(appDir());
+    m_items.clear();
+    QFile file(appDir() + "/playlist.json");
+    if (file.open(QIODevice::ReadOnly)) {
+        const QJsonObject root = QJsonDocument::fromJson(file.readAll()).object();
+        for (const QJsonValue &value : root.value("items").toArray()) {
+            const QJsonObject object = value.toObject();
+            Item item;
+            item.kind = object.value("kind").toString();
+            item.path = object.value("path").toString();
+            item.title = object.value("title").toString();
+            item.text = object.value("text").toString();
+            item.duration = object.value("duration").toInt(8);
+            if (item.kind == "image" || item.kind == "video" || item.kind == "text")
+                m_items.append(item);
+        }
+    }
+    m_dirty = !QFileInfo::exists(outputPath());
+    rebuildItemsCache();
+    if (m_state == State::Idle)
+        refreshStatus();
+}
+
+void Backend::savePlaylist() {
+    QDir().mkpath(appDir());
+    QJsonArray array;
+    for (const Item &item : m_items) {
+        array.append(QJsonObject{{"kind", item.kind},
+                                 {"path", item.path},
+                                 {"title", item.title},
+                                 {"text", item.text},
+                                 {"duration", item.duration}});
+    }
+    QSaveFile file(appDir() + "/playlist.json");
+    file.setDirectWriteFallback(false);
+    if (!file.open(QIODevice::WriteOnly))
+        return;
+    file.write(QJsonDocument(QJsonObject{{"items", array}}).toJson(QJsonDocument::Indented));
+    file.commit();
+}
+
+void Backend::rebuildItemsCache() {
+    QVariantList cache;
+    for (const Item &item : m_items) {
+        QString title = item.title;
+        if (item.kind == "text") {
+            if (title.isEmpty())
+                title = item.text.split('\n').value(0);
+        } else if (title.isEmpty()) {
+            title = QFileInfo(item.path).fileName();
+        }
+        cache.append(QVariantMap{{"kind", item.kind},
+                                 {"title", title},
+                                 {"text", item.text},
+                                 {"path", item.path},
+                                 {"duration", item.duration},
+                                 {"missing", item.kind != "text" && !QFileInfo::exists(item.path)}});
+    }
+    m_itemsCache = cache;
+    emit itemsChanged();
+}
+
+void Backend::rebuildTvsCache() {
+    QVariantList cache;
+    for (const Tv &tv : m_tvs) {
+        cache.append(QVariantMap{{"name", tv.name},
+                                 {"model", tv.model},
+                                 {"descriptionUrl", tv.descriptionUrl},
+                                 {"chosen", tv.chosen}});
+    }
+    m_tvsCache = cache;
+    emit tvsChanged();
+}
+
+int Backend::chosenCount() const {
+    int count = 0;
+    for (const Tv &tv : m_tvs)
+        count += tv.chosen ? 1 : 0;
+    return count;
+}
+
+QString Backend::kindForPath(const QString &path) {
+    if (suffixIn(path, {"jpg", "jpeg", "png", "gif", "webp", "bmp", "avif"}))
+        return "image";
+    if (suffixIn(path, {"mp4", "mkv", "mov", "avi", "webm", "m4v", "mpg", "mpeg"}))
+        return "video";
+    return {};
+}
+
+void Backend::addMedia() {
+    if (!m_picker) {
+        setState(State::Error, -9);
+        return;
+    }
+    m_picker->openMedia();
+}
+
+void Backend::addMediaUrls(const QList<QUrl> &urls) {
+    int added = 0;
+    for (const QUrl &url : urls) {
+        const QString path = url.toLocalFile();
+        const QString kind = kindForPath(path);
+        if (kind.isEmpty() || !QFileInfo::exists(path))
+            continue;
+        Item item;
+        item.kind = kind;
+        item.path = path;
+        item.duration = kind == "image" ? 8 : 0;
+        m_items.append(item);
+        ++added;
+    }
+    if (added == 0) {
+        if (!urls.isEmpty())
+            setState(State::Error, -10);
+        return;
+    }
+    m_dirty = true;
+    rebuildItemsCache();
+    savePlaylist();
+    if (m_state == State::Error || m_state == State::Idle)
+        setState(State::Idle);
+}
+
+void Backend::addTextSlide(const QString &title, const QString &text, int duration) {
+    if (title.trimmed().isEmpty() && text.trimmed().isEmpty())
+        return;
+    Item item;
+    item.kind = "text";
+    item.title = title.trimmed();
+    item.text = text.trimmed();
+    item.duration = qBound(2, duration, 600);
+    m_items.append(item);
+    m_dirty = true;
+    rebuildItemsCache();
+    savePlaylist();
+    if (m_state == State::Error || m_state == State::Idle)
+        setState(State::Idle);
+}
+
+void Backend::removeItem(int index) {
+    if (index < 0 || index >= m_items.size())
+        return;
+    m_items.remove(index);
+    m_dirty = true;
+    rebuildItemsCache();
+    savePlaylist();
+    if (m_state == State::Idle)
+        refreshStatus();
+}
+
+void Backend::moveItem(int index, int delta) {
+    const int target = index + delta;
+    if (index < 0 || index >= m_items.size() || target < 0 || target >= m_items.size())
+        return;
+    m_items.swapItemsAt(index, target);
+    m_dirty = true;
+    rebuildItemsCache();
+    savePlaylist();
+}
+
+void Backend::setItemDuration(int index, int seconds) {
+    if (index < 0 || index >= m_items.size())
+        return;
+    Item &item = m_items[index];
+    item.duration = item.kind == "video" ? qMax(0, seconds) : qBound(2, seconds, 600);
+    m_dirty = true;
+    rebuildItemsCache();
+    savePlaylist();
+}
+
+void Backend::setTvChosen(int index, bool chosen) {
+    if (index < 0 || index >= m_tvs.size())
+        return;
+    m_tvs[index].chosen = chosen;
+    rebuildTvsCache();
+}
+
+void Backend::setTvDescriptionUrl(const QString &url) {
+    m_tvs = {Tv{{}, {}, url, {}, true}};
+    rebuildTvsCache();
+}
+
+// --- pure helpers ---------------------------------------------------------------
+
+QString Backend::mimeForUrl(const QUrl &url) {
+    const QString suffix = QFileInfo(url.path()).suffix().toLower();
+    if (suffix == "mp4")
+        return "video/mp4";
+    if (suffix == "mkv")
+        return "video/x-matroska";
+    if (suffix == "avi")
+        return "video/x-msvideo";
+    if (suffix == "ts")
+        return "video/vnd.dlna.mpeg-tts";
+    if (suffix == "webm")
+        return "video/webm";
+    if (suffix == "mov")
+        return "video/quicktime";
+    if (suffix == "mpg" || suffix == "mpeg")
+        return "video/mpeg";
+    return {};
+}
+
+QString Backend::protocolInfoFor(const QUrl &url, const QString &mimeOverride, const QString &features) {
+    QString mime = mimeOverride.split(';').value(0).trimmed().toLower();
+    if (mime.isEmpty())
+        mime = mimeForUrl(url);
+    if (mime.isEmpty())
+        mime = "application/octet-stream";
+    if (mime == "video/mp4")
+        return "http-get:*:video/mp4:DLNA.ORG_PN=AVC_MP4_HD_720p_AAC;DLNA.ORG_CI=0";
+    return "http-get:*:" + mime + ":" + (features.isEmpty() ? "*" : features);
+}
+
+QString Backend::didlMetadata(const QString &title, const QUrl &url, const QString &mimeOverride,
+                              const QString &features) {
+    QString shown = title.trimmed();
+    if (shown.isEmpty()) {
+        shown = QFileInfo(url.path()).fileName();
+        if (shown.isEmpty() || !shown.contains('.'))
+            shown = QStringLiteral("Loop");
+    }
+    QString mime = mimeOverride.split(';').value(0).trimmed().toLower();
+    if (mime.isEmpty())
+        mime = mimeForUrl(url);
+    const QString upnpClass = mime.startsWith("video/") || mime.isEmpty() ? "object.item.videoItem" : "object.item";
+    return "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\" "
+           "xmlns:dc=\"http://purl.org/dc/elements/1.1/\" "
+           "xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\">"
+           "<item id=\"0\" parentID=\"-1\" restricted=\"false\">"
+           "<dc:title>" + xmlEscape(shown) + "</dc:title>"
+           "<upnp:class>" + upnpClass + "</upnp:class>"
+           "<res protocolInfo=\"" + protocolInfoFor(url, mimeOverride, features) + "\">"
+           + xmlEscape(url.toString()) + "</res>"
+           "</item></DIDL-Lite>";
+}
+
+QByteArray Backend::soapEnvelope(const QString &action, const QString &inner) {
+    const QString body = "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+                         "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" "
+                         "s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">"
+                         "<s:Body><u:" + action + " xmlns:u=\"urn:schemas-upnp-org:service:AVTransport:1\">"
+                         + inner + "</u:" + action + "></s:Body></s:Envelope>";
+    return body.toUtf8();
+}
+
+QString Backend::setUriInner(const QUrl &url, const QString &metadata) {
+    // CurrentURIMetaData is a string holding XML. Samsung's parser does not
+    // read it back out of a CDATA section — it answers error 714, Illegal
+    // MIME type — so it goes out as escaped text, the way DLNA expects.
+    return "<InstanceID>0</InstanceID><CurrentURI>" + xmlEscape(url.toString())
+           + "</CurrentURI><CurrentURIMetaData>" + xmlEscape(metadata) + "</CurrentURIMetaData>";
+}
+
+bool Backend::parseDescription(const QByteArray &xml, QString *name, QString *model, QString *control) {
+    const QString type = tagText(xml, "deviceType");
+    if (!type.contains("MediaRenderer"))
+        return false;
+    if (name)
+        *name = tagText(xml, "friendlyName");
+    if (model)
+        *model = tagText(xml, "modelName");
+    if (control) {
+        static const QRegularExpression service(R"(<service>(.*?)</service>)",
+                                                QRegularExpression::DotMatchesEverythingOption);
+        static const QRegularExpression typeTag(R"(<serviceType>([^<]*)</serviceType>)");
+        static const QRegularExpression controlTag(R"(<controlURL>([^<]*)</controlURL>)");
+        control->clear();
+        const QString text = QString::fromUtf8(xml);
+        auto it = service.globalMatch(text);
+        while (it.hasNext()) {
+            const QString block = it.next().captured(1);
+            if (typeTag.match(block).captured(1).contains("AVTransport")) {
+                *control = controlTag.match(block).captured(1);
+                break;
+            }
+        }
+        if (control->isEmpty())
+            return false;
+    }
+    return true;
+}
+
+QString Backend::transportStateFromXml(const QByteArray &xml) {
+    return tagText(xml, "CurrentTransportState");
+}
+
+int Backend::upnpErrorCode(const QByteArray &xml) {
+    const QString code = tagText(xml, "errorCode");
+    return code.isEmpty() ? 0 : code.toInt();
+}
+
+QString Backend::lanIpv4() {
+    QString ifaceName;
+    QFile route(QStringLiteral("/proc/net/route"));
+    if (route.open(QIODevice::ReadOnly)) {
+        const QStringList lines = QString::fromUtf8(route.readAll()).split('\n');
+        for (const QString &line : lines.mid(1)) {
+            const QStringList fields = line.simplified().split(' ');
+            if (fields.size() > 2 && fields.value(1) == "00000000") {
+                ifaceName = fields.value(0);
+                break;
+            }
+        }
+    }
+    auto ipv4Of = [](const QNetworkInterface &iface) {
+        for (const QNetworkAddressEntry &entry : iface.addressEntries()) {
+            const QHostAddress address = entry.ip();
+            if (address.protocol() == QAbstractSocket::IPv4Protocol && !address.isLoopback())
+                return address.toString();
+        }
+        return QString();
+    };
+    if (!ifaceName.isEmpty()) {
+        const QString found = ipv4Of(QNetworkInterface::interfaceFromName(ifaceName));
+        if (!found.isEmpty())
+            return found;
+    }
+    for (const QNetworkInterface &iface : QNetworkInterface::allInterfaces()) {
+        if (iface.flags().testFlag(QNetworkInterface::IsUp) && !iface.flags().testFlag(QNetworkInterface::IsLoopBack)) {
+            const QString found = ipv4Of(iface);
+            if (!found.isEmpty())
+                return found;
+        }
+    }
+    return {};
+}
+
+QString Backend::fontFile(bool bold) {
+    const QStringList candidates = bold
+                                       ? QStringList{"/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+                                                     "/usr/share/fonts/noto/NotoSans-Bold.ttf",
+                                                     "/usr/share/fonts/liberation/LiberationSans-Bold.ttf",
+                                                     "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf"}
+                                       : QStringList{"/usr/share/fonts/TTF/DejaVuSans.ttf",
+                                                     "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+                                                     "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+                                                     "/usr/share/fonts/dejavu/DejaVuSans.ttf"};
+    for (const QString &candidate : candidates) {
+        if (QFileInfo::exists(candidate))
+            return candidate;
+    }
+    const QString wanted = bold ? "Sans-Bold" : "Sans-Regular";
+    QDirIterator it("/usr/share/fonts", QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        const QString path = it.next();
+        if (QFileInfo(path).fileName().contains(wanted) && path.endsWith(".ttf"))
+            return path;
+    }
+    return {};
+}
+
+QStringList Backend::probeArgs(const QString &path) {
+    return {"-v", "error", "-show_entries", "stream=codec_type", "-show_entries", "format=duration", "-of",
+            "default=noprint_wrappers=1", path};
+}
+
+QStringList Backend::imageSegmentArgs(const QString &path, const QString &out, int duration, int w, int h) {
+    // Every segment carries a silent AAC track: the concat demuxer keeps only
+    // the streams all segments share, so a silent segment would strip the
+    // audio from the whole loop.
+    return {"-y", "-loop", "1", "-framerate", "30", "-t", QString::number(duration), "-i", path,
+            "-f",            "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
+            "-filter_complex", "[0:v]" + videoFilterChain(w, h) + "[v];[1:a]aresample=48000[a]",
+            "-map",          "[v]", "-map", "[a]", "-c:v", "libx264", "-profile:v", "main",
+            "-level",        "4.1", "-preset", "veryfast", "-crf", "20",
+            "-c:a",          "aac", "-b:a", "128k", "-shortest", out};
+}
+
+QStringList Backend::videoSegmentArgs(const QString &path, const QString &out, int durationCap, int w, int h,
+                                      bool hasAudio) {
+    QStringList args = {"-y", "-i", path};
+    if (durationCap > 0)
+        args += {"-t", QString::number(durationCap)};
+    if (hasAudio) {
+        args += {"-vf", videoFilterChain(w, h), "-c:v", "libx264", "-profile:v", "main",
+                 "-level", "4.1", "-preset", "veryfast", "-crf", "20",
+                 "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2"};
+    } else {
+        args += {"-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
+                 "-filter_complex", "[0:v]" + videoFilterChain(w, h) + "[v];[1:a]aresample=48000[a]",
+                 "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-profile:v", "main",
+                 "-level", "4.1", "-preset", "veryfast", "-crf", "20", "-c:a", "aac", "-b:a", "128k"};
+    }
+    args += {"-shortest", out};
+    return args;
+}
+
+QStringList Backend::textSegmentArgs(const QString &out, const QString &titleFile, const QString &bodyFile,
+                                     const QString &boldFont, const QString &regularFont, int duration, int w,
+                                     int h) {
+    const QString filter = "[0:v]drawtext=fontfile=" + filterEscape(boldFont)
+                           + ":textfile=" + filterEscape(titleFile)
+                           + ":fontsize=54:fontcolor=white:x=(w-text_w)/2:y=(h/2)-110:line_spacing=8,"
+                             "drawtext=fontfile=" + filterEscape(regularFont)
+                           + ":textfile=" + filterEscape(bodyFile)
+                           + ":fontsize=34:fontcolor=white:x=(w-text_w)/2:y=(h/2)+16:line_spacing=10[v];"
+                             "[1:a]aresample=48000[a]";
+    return {"-y", "-f", "lavfi", "-i",
+            "color=c=0x14171d:s=" + QString::number(w) + 'x' + QString::number(h) + ":r=30",
+            "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
+            "-t", QString::number(duration), "-filter_complex", filter, "-map", "[v]", "-map", "[a]",
+            "-c:v", "libx264", "-profile:v", "main", "-level", "4.1", "-preset", "veryfast", "-crf", "20",
+            "-c:a", "aac", "-b:a", "128k", out};
+}
+
+QString Backend::concatListText(const QStringList &segments) {
+    QString text;
+    for (const QString &segment : segments)
+        text += "file '" + QString(segment).replace('\'', "'\\''") + "'\n";
+    return text;
+}
+
+// --- network primitives ---------------------------------------------------------
+
+void Backend::httpGet(const QUrl &url, ReplyCallback callback) {
+    QNetworkRequest request(url);
+    request.setHeader(QNetworkRequest::UserAgentHeader, "Loop/0.1.0");
+    request.setTransferTimeout(5000);
+    QNetworkReply *reply = m_net->get(request);
+    connect(reply, &QNetworkReply::finished, this, [reply, callback] {
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const QByteArray body = reply->readAll();
+        const bool ok = reply->error() == QNetworkReply::NoError && status == 200;
+        reply->deleteLater();
+        callback(ok, body, status);
+    });
+}
+
+void Backend::soapCall(const QString &controlUrl, const QString &action, const QString &inner,
+                       ReplyCallback callback) {
+    if (controlUrl.isEmpty()) {
+        callback(false, {}, 0);
+        return;
+    }
+    QNetworkRequest request{QUrl(controlUrl)};
+    request.setHeader(QNetworkRequest::ContentTypeHeader, "text/xml; charset=\"utf-8\"");
+    request.setRawHeader("SOAPACTION", ("\"urn:schemas-upnp-org:service:AVTransport:1#" + action + "\"").toUtf8());
+    request.setTransferTimeout(30000);
+    QNetworkReply *reply = m_net->post(request, soapEnvelope(action, inner));
+    connect(reply, &QNetworkReply::finished, this, [reply, callback] {
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const QByteArray body = reply->readAll();
+        const bool ok = reply->error() == QNetworkReply::NoError && status == 200;
+        reply->deleteLater();
+        callback(ok, body, status);
+    });
+}
+
+void Backend::fetchDescription(const QUrl &url,
+                               const std::function<void(bool, const QString &, const QString &, const QString &)> &done) {
+    httpGet(url, [url, done](bool ok, const QByteArray &body, int) {
+        QString name, model, control;
+        if (!ok || !parseDescription(body, &name, &model, &control)) {
+            done(false, {}, {}, {});
+            return;
+        }
+        done(true, name, model, url.resolved(QUrl(control)).toString());
+    });
+}
+
+void Backend::rendererState(const QUrl &descriptionUrl, const std::function<void(const QString &)> &done) {
+    fetchDescription(descriptionUrl, [this, done](bool ok, const QString &, const QString &, const QString &control) {
+        if (!ok) {
+            done({});
+            return;
+        }
+        soapCall(control, "GetTransportInfo", "<InstanceID>0</InstanceID>",
+                 [done](bool played, const QByteArray &body, int) {
+                     done(played ? transportStateFromXml(body) : QString());
+                 });
+    });
+}
+
+void Backend::stopRenderer(const QUrl &descriptionUrl, const std::function<void(bool)> &done) {
+    fetchDescription(descriptionUrl, [this, done](bool ok, const QString &, const QString &, const QString &control) {
+        if (!ok) {
+            done(false);
+            return;
+        }
+        soapCall(control, "Stop", "<InstanceID>0</InstanceID>", [this, control, done](bool, const QByteArray &, int) {
+            // As in stopSignage: a playing Samsung answers the first Stop
+            // with a pause, so confirm and ask once more when paused.
+            soapCall(control, "GetTransportInfo", "<InstanceID>0</InstanceID>",
+                     [this, control, done](bool okAgain, const QByteArray &body, int) {
+                         if (okAgain && transportStateFromXml(body).startsWith("PAUSED")) {
+                             soapCall(control, "Stop", "<InstanceID>0</InstanceID>",
+                                      [done](bool, const QByteArray &, int) { done(true); });
+                             return;
+                         }
+                         done(true);
+                     });
+        });
+    });
+}
+
+void Backend::probeMime(const QUrl &url, const std::function<void(const QString &, const QString &)> &done) {
+    QNetworkRequest request(url);
+    request.setHeader(QNetworkRequest::UserAgentHeader, "Loop/0.1.0");
+    request.setRawHeader("GetContentFeatures.dlna.org", "1");
+    request.setTransferTimeout(5000);
+    QNetworkReply *reply = m_net->head(request);
+    connect(reply, &QNetworkReply::finished, this, [reply, done] {
+        QString mime = reply->header(QNetworkRequest::ContentTypeHeader).toString()
+                           .split(';').value(0).trimmed().toLower();
+        QString features = QString::fromUtf8(reply->rawHeader("contentFeatures.dlna.org")).trimmed();
+        if (features.isEmpty())
+            features = "*";
+        reply->deleteLater();
+        done(mime, features);
+    });
+}
+
+// --- scanning ---------------------------------------------------------------------
+
+void Backend::scan() {
+    if (m_scanning)
+        return;
+    m_scanning = true;
+    emit scanningChanged();
+    m_scanResults.clear();
+    m_foundDescriptions.clear();
+    setState(State::Scanning);
+    m_scanIsSsdpPhase = true;
+    m_scanQueue.clear();
+    const QString message = "M-SEARCH * HTTP/1.1\r\n"
+                            "HOST: 239.255.255.250:1900\r\n"
+                            "MAN: \"ssdp:discover\"\r\n"
+                            "MX: 3\r\n"
+                            "ST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n\r\n";
+    m_ssdp->writeDatagram(message.toUtf8(), QHostAddress("239.255.255.250"), 1900);
+    m_ssdpTimer->start(2500);
+}
+
+void Backend::finishScan() {
+    if (!m_scanning)
+        return;
+    m_scanning = false;
+    m_scanIsSsdpPhase = false;
+    for (QNetworkReply *reply : m_scanReplies)
+        reply->abort();
+    m_scanReplies.clear();
+    m_scanInFlight = 0;
+    m_scanQueue.clear();
+    m_tvs = m_scanResults;
+    rebuildTvsCache();
+    emit scanningChanged();
+    if (!m_signage && !m_rendering)
+        setState(State::Ready);
+    emit scanFinished();
+}
+
+void Backend::probeHosts() {
+    if (!m_scanning)
+        return;
+    while (m_scanInFlight < 40 && !m_scanQueue.isEmpty()) {
+        const QString host = m_scanQueue.takeFirst();
+        ++m_scanInFlight;
+        QNetworkRequest request(QUrl("http://" + host + ":9197/dmr"));
+        request.setHeader(QNetworkRequest::UserAgentHeader, "Loop/0.1.0");
+        request.setTransferTimeout(700);
+        QNetworkReply *reply = m_net->get(request);
+        m_scanReplies.append(reply);
+        connect(reply, &QNetworkReply::finished, this, [this, reply, host] {
+            m_scanReplies.removeAll(reply);
+            --m_scanInFlight;
+            const QByteArray body = reply->readAll();
+            const bool ok = reply->error() == QNetworkReply::NoError
+                            && reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() == 200;
+            reply->deleteLater();
+            if (m_scanning && ok) {
+                QString name, model, control;
+                if (parseDescription(body, &name, &model, &control)) {
+                    const QString descUrl = "http://" + host + ":9197/dmr";
+                    bool known = false;
+                    for (const Tv &tv : m_scanResults)
+                        known = known || tv.descriptionUrl == descUrl;
+                    if (!known)
+                        m_scanResults.append(Tv{name, model, descUrl,
+                                                QUrl(descUrl).resolved(QUrl(control)).toString(), true});
+                }
+            }
+            if (m_scanning) {
+                if (m_scanQueue.isEmpty() && m_scanInFlight == 0)
+                    finishScan();
+                else
+                    probeHosts();
+            }
+        });
+    }
+    if (m_scanning && m_scanQueue.isEmpty() && m_scanInFlight == 0)
+        finishScan();
+}
+
+// --- rendering ----------------------------------------------------------------------
+
+void Backend::render() {
+    if (m_rendering)
+        return;
+    if (m_items.isEmpty()) {
+        setState(State::Error, -5);
+        emit renderFinished(false);
+        return;
+    }
+    for (const Item &item : m_items) {
+        if (item.kind != "text" && !QFileInfo::exists(item.path)) {
+            setState(State::Error, -8, QFileInfo(item.path).fileName());
+            emit renderFinished(false);
+            return;
+        }
+    }
+    const bool hasText = std::any_of(m_items.begin(), m_items.end(),
+                                     [](const Item &item) { return item.kind == "text"; });
+    if (hasText && (fontFile(true).isEmpty() || fontFile(false).isEmpty())) {
+        setState(State::Error, -6);
+        emit renderFinished(false);
+        return;
+    }
+    if (QStandardPaths::findExecutable("ffmpeg").isEmpty()
+        || QStandardPaths::findExecutable("ffprobe").isEmpty()) {
+        setState(State::Error, -4);
+        emit renderFinished(false);
+        return;
+    }
+    QDir().mkpath(cacheDir());
+    for (const QFileInfo &old : QDir(cacheDir()).entryInfoList({"seg-*.mp4"}))
+        QFile::remove(old.absoluteFilePath());
+    m_jobs.clear();
+    m_segmentsBuilt = false;
+    m_plannedTotal = 0;
+    m_plannedDone = 0;
+    m_renderProgress = 0;
+    emit renderProgressChanged();
+    m_ffmpegLog.clear();
+    for (int i = 0; i < m_items.size(); ++i) {
+        if (m_items.at(i).kind == "video")
+            m_jobs.append(Job{probeArgs(m_items.at(i).path), i, 0});
+    }
+    m_rendering = true;
+    emit renderingChanged();
+    setState(State::Rendering);
+    m_jobIndex = 0;
+    if (m_jobs.isEmpty())
+        buildSegments();
+    runNextJob();
+}
+
+void Backend::buildSegments() {
+    m_segmentsBuilt = true;
+    m_jobs.clear();
+    m_jobIndex = 0;
+    const int w = m_resolutionHeight >= 1080 ? 1920 : 1280;
+    const int h = m_resolutionHeight >= 1080 ? 1080 : 720;
+    QStringList segments;
+    for (int i = 0; i < m_items.size(); ++i) {
+        const Item &item = m_items.at(i);
+        const QString segment = cacheDir() + QStringLiteral("/seg-%1.mp4").arg(i);
+        segments.append(segment);
+        double effective = 0;
+        QStringList args;
+        if (item.kind == "image") {
+            effective = item.duration;
+            args = imageSegmentArgs(item.path, segment, item.duration, w, h);
+        } else if (item.kind == "video") {
+            const double cap = item.duration;
+            const double probed = item.probed > 0 ? item.probed : cap;
+            effective = item.duration > 0 ? qMin(cap, probed) : (item.probed > 0 ? item.probed : 10);
+            args = videoSegmentArgs(item.path, segment, item.duration, w, h, item.hasAudio);
+        } else {
+            effective = item.duration;
+            const QString titleFile = cacheDir() + QStringLiteral("/slide-%1-title.txt").arg(i);
+            const QString bodyFile = cacheDir() + QStringLiteral("/slide-%1-body.txt").arg(i);
+            const QString titleText = item.title.isEmpty() ? item.text.split('\n').value(0) : item.title;
+            const QString bodyText = item.title.isEmpty() ? item.text.split('\n').mid(1).join('\n') : item.text;
+            auto writeTextFile = [](const QString &path, const QString &content) {
+                QFile handle(path);
+                if (handle.open(QIODevice::WriteOnly))
+                    handle.write(content.toUtf8());
+            };
+            writeTextFile(titleFile, titleText);
+            writeTextFile(bodyFile, bodyText);
+            args = textSegmentArgs(segment, titleFile, bodyFile, fontFile(true), fontFile(false),
+                                   item.duration, w, h);
+        }
+        m_plannedTotal += effective;
+        m_jobs.append(Job{args, i, effective});
+    }
+    const QString listFile = cacheDir() + "/concat.txt";
+    QFile listHandle(listFile);
+    if (listHandle.open(QIODevice::WriteOnly))
+        listHandle.write(concatListText(segments).toUtf8());
+    const QString tmpOut = outputPath() + ".tmp.mp4";
+    m_jobs.append(Job{{"-y", "-f", "concat", "-safe", "0", "-i", listFile, "-c", "copy",
+                       "-movflags", "+faststart", tmpOut},
+                      -1, 0});
+}
+
+void Backend::runNextJob() {
+    if (!m_rendering)
+        return;
+    if (m_jobIndex >= m_jobs.size()) {
+        finishRender(true);
+        return;
+    }
+    const Job &job = m_jobs.at(m_jobIndex);
+    // probeArgs and the segment builders return flags only, no program name;
+    // the program itself is chosen here (ffprobe while probing, ffmpeg after).
+    const QString program = job.itemIndex >= 0 && !m_segmentsBuilt ? "ffprobe" : "ffmpeg";
+    m_process->setProgram(QStandardPaths::findExecutable(program));
+    m_process->setArguments(job.args);
+    m_process->start();
+    if (!m_process->waitForStarted(5000))
+        finishRender(false);
+}
+
+void Backend::handleJobFinished(int exitCode, QProcess::ExitStatus exitStatus) {
+    if (!m_rendering)
+        return;
+    const Job job = m_jobs.value(m_jobIndex);
+    if (!m_segmentsBuilt && job.itemIndex >= 0) {
+        const QString output = QString::fromUtf8(m_process->readAllStandardOutput());
+        Item &item = m_items[job.itemIndex];
+        item.hasAudio = output.contains("codec_type=audio");
+        static const QRegularExpression durationPattern(R"(duration=([\d.]+))");
+        const auto match = durationPattern.match(output);
+        if (match.hasMatch())
+            item.probed = match.captured(1).toDouble();
+    }
+    if (exitCode != 0 || exitStatus != QProcess::NormalExit) {
+        finishRender(false);
+        return;
+    }
+    m_plannedDone += job.span;
+    if (m_plannedTotal > 0) {
+        m_renderProgress = m_plannedDone / m_plannedTotal;
+        emit renderProgressChanged();
+    }
+    ++m_jobIndex;
+    if (m_jobIndex >= m_jobs.size() && !m_segmentsBuilt) {
+        buildSegments();
+        m_jobIndex = 0;
+    }
+    runNextJob();
+}
+
+void Backend::finishRender(bool ok) {
+    if (m_process->state() != QProcess::NotRunning)
+        m_process->kill();
+    m_rendering = false;
+    emit renderingChanged();
+    if (ok) {
+        const QString tmpOut = outputPath() + ".tmp.mp4";
+        QFile::remove(outputPath());
+        QFile::rename(tmpOut, outputPath());
+        m_dirty = false;
+        m_renderProgress = 1;
+        emit renderProgressChanged();
+        setState(State::Rendered);
+    } else {
+        m_signageAfterRender = false;
+        setState(State::Error, -11);
+    }
+    emit renderFinished(ok);
+    if (ok && m_signageAfterRender) {
+        m_signageAfterRender = false;
+        beginSignage();
+    }
+}
+
+// --- signage playback -------------------------------------------------------------------
+
+void Backend::startSignage() {
+    if (m_signage || m_rendering)
+        return;
+    if (m_items.isEmpty()) {
+        setState(State::Error, -5);
+        emit signageFinished(false);
+        return;
+    }
+    if (chosenCount() == 0) {
+        setState(State::Error, -7);
+        emit signageFinished(false);
+        return;
+    }
+    if (m_dirty || !QFileInfo::exists(outputPath())) {
+        m_signageAfterRender = true;
+        render();
+        return;
+    }
+    beginSignage();
+}
+
+void Backend::beginSignage() {
+    if (!m_server->start(outputPath(), lanIpv4())) {
+        setState(State::Error, 0);
+        emit signageFinished(false);
+        return;
+    }
+    m_serverUrl = m_server->url();
+    emit serverChanged();
+    setState(State::Working);
+    probeMime(QUrl(m_serverUrl), [this](const QString &mime, const QString &features) {
+        const QUrl url(m_serverUrl);
+        m_signageInner = setUriInner(url, didlMetadata("Loop", url, mime, features));
+        m_startQueue.clear();
+        for (int i = 0; i < m_tvs.size(); ++i) {
+            if (m_tvs.at(i).chosen)
+                m_startQueue.append(i);
+        }
+        m_startedCount = 0;
+        startNextTv();
+    });
+}
+
+void Backend::startNextTv() {
+    if (m_startQueue.isEmpty()) {
+        if (m_startedCount > 0) {
+            m_signage = true;
+            emit signageChanged();
+            setState(State::Signage);
+            updatePollTimer();
+            emit signageFinished(true);
+        } else {
+            m_server->stop();
+            m_serverUrl.clear();
+            emit serverChanged();
+            setState(State::Error, m_lastCastError);
+            emit signageFinished(false);
+        }
+        return;
+    }
+    const int index = m_startQueue.takeFirst();
+    const Tv tv = m_tvs.value(index);
+    if (!tv.controlUrl.isEmpty()) {
+        castToTv(index);
+        return;
+    }
+    fetchDescription(QUrl(tv.descriptionUrl),
+                     [this, index](bool ok, const QString &name, const QString &model, const QString &control) {
+                         if (ok && index < m_tvs.size()) {
+                             m_tvs[index].name = name;
+                             m_tvs[index].model = model;
+                             m_tvs[index].controlUrl = control;
+                             rebuildTvsCache();
+                             castToTv(index);
+                             return;
+                         }
+                         startNextTv();
+                     });
+}
+
+void Backend::castToTv(int tvIndex) {
+    const QString controlUrl = m_tvs.value(tvIndex).controlUrl;
+    setAndPlay(controlUrl, [this, tvIndex, controlUrl](bool ok, int errorCode) {
+        if (ok) {
+            m_active.append(ActiveTv{tvIndex, controlUrl, 0});
+            ++m_startedCount;
+        } else if (errorCode != 0) {
+            m_lastCastError = errorCode;
+        }
+        startNextTv();
+    });
+}
+
+void Backend::setAndPlay(const QString &controlUrl, const std::function<void(bool, int)> &done) {
+    soapCall(controlUrl, "SetAVTransportURI", m_signageInner,
+             [this, controlUrl, done](bool ok, const QByteArray &body, int) {
+                 if (!ok) {
+                     done(false, upnpErrorCode(body));
+                     return;
+                 }
+                 soapCall(controlUrl, "Play", "<InstanceID>0</InstanceID><Speed>1</Speed>",
+                          [done](bool played, const QByteArray &body, int) {
+                              // 701 is how Samsung answers Play while it transitions.
+                              const int code = upnpErrorCode(body);
+                              done(played || code == 701, played ? 0 : code);
+                          });
+             });
+}
+
+void Backend::pollSignage() {
+    if (!m_signage || m_polling)
+        return;
+    m_polling = true;
+    auto pending = std::make_shared<int>(0);
+    const QVector<ActiveTv> snapshot = m_active;
+    for (const ActiveTv &tv : snapshot) {
+        ++*pending;
+        soapCall(tv.controlUrl, "GetTransportInfo", "<InstanceID>0</InstanceID>",
+                 [this, tv, pending](bool ok, const QByteArray &body, int) {
+                     if (ok) {
+                         const QString state = transportStateFromXml(body);
+                         if (state == "STOPPED" || state == "NO_MEDIA_PRESENT" || state == "ERROR_OCCURRED") {
+                             setAndPlay(tv.controlUrl, [this, tv](bool played, int) {
+                                 if (!played) {
+                                     for (int i = 0; i < m_active.size(); ++i) {
+                                         if (m_active.at(i).controlUrl == tv.controlUrl
+                                             && ++m_active[i].failures >= 3)
+                                             m_active.remove(i);
+                                     }
+                                     if (m_active.isEmpty()) {
+                                         m_signage = false;
+                                         emit signageChanged();
+                                         setState(State::Error, 0);
+                                     }
+                                 }
+                             });
+                         }
+                     }
+                     if (--*pending == 0)
+                         m_polling = false;
+                 });
+    }
+    if (*pending == 0)
+        m_polling = false;
+}
+
+void Backend::stopSignage() {
+    m_signageAfterRender = false;
+    const QVector<ActiveTv> active = m_active;
+    m_active.clear();
+    const bool wasSignage = m_signage;
+    m_signage = false;
+    emit signageChanged();
+    m_poll->stop();
+    for (const ActiveTv &tv : active) {
+        soapCall(tv.controlUrl, "Stop", "<InstanceID>0</InstanceID>",
+                 [this, tv](bool, const QByteArray &, int) {
+                     // A Samsung that was playing answers the first Stop with
+                     // a pause; a second one lands on STOPPED.
+                     soapCall(tv.controlUrl, "GetTransportInfo", "<InstanceID>0</InstanceID>",
+                              [this, tv](bool ok, const QByteArray &body, int) {
+                                  if (ok && transportStateFromXml(body).startsWith("PAUSED"))
+                                      soapCall(tv.controlUrl, "Stop", "<InstanceID>0</InstanceID>",
+                                               [](bool, const QByteArray &, int) {});
+                              });
+                 });
+    }
+    m_server->stop();
+    m_serverUrl.clear();
+    emit serverChanged();
+    if (wasSignage)
+        setState(State::Stopped);
+    emit signageFinished(true);
+}

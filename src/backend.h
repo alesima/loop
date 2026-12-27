@@ -1,0 +1,216 @@
+#pragma once
+
+#include <QByteArray>
+#include <QObject>
+#include <QProcess>
+#include <QString>
+#include <QStringList>
+#include <QUrl>
+#include <QVariantList>
+#include <QVector>
+#include <functional>
+
+class FilePicker;
+class LoopServer;
+class QNetworkAccessManager;
+class QNetworkReply;
+class QProcess;
+class QUdpSocket;
+class QTimer;
+
+// Loop's one job: turn a playlist of photos, videos, and text slides into a
+// single looping MP4 (rendered with ffmpeg) and play it, on loop, on the
+// DLNA TVs on this network — the Beam cast, pointed at signage.
+class Backend : public QObject {
+    Q_OBJECT
+    Q_PROPERTY(QVariantList items READ items NOTIFY itemsChanged)
+    Q_PROPERTY(QVariantList tvs READ tvs NOTIFY tvsChanged)
+    Q_PROPERTY(int chosenCount READ chosenCount NOTIFY tvsChanged)
+    Q_PROPERTY(bool scanning READ scanning NOTIFY scanningChanged)
+    Q_PROPERTY(bool rendering READ rendering NOTIFY renderingChanged)
+    Q_PROPERTY(double renderProgress READ renderProgress NOTIFY renderProgressChanged)
+    Q_PROPERTY(bool signageActive READ signageActive NOTIFY signageChanged)
+    Q_PROPERTY(QString serverUrl READ serverUrl NOTIFY serverChanged)
+    Q_PROPERTY(int resolutionHeight READ resolutionHeight WRITE setResolutionHeight NOTIFY resolutionChanged)
+    Q_PROPERTY(QString statusText READ statusText NOTIFY statusChanged)
+
+public:
+    explicit Backend(FilePicker *picker = nullptr, const QString &appDataDir = {}, QObject *parent = nullptr);
+
+    void start();
+    void loadPlaylist();
+    void retranslate() { refreshStatus(); }
+
+    QVariantList items() const { return m_itemsCache; }
+    QVariantList tvs() const { return m_tvsCache; }
+    int chosenCount() const;
+    bool scanning() const { return m_scanning; }
+    bool rendering() const { return m_rendering; }
+    double renderProgress() const { return m_renderProgress; }
+    bool signageActive() const { return m_signage; }
+    QString serverUrl() const { return m_serverUrl; }
+    int resolutionHeight() const { return m_resolutionHeight; }
+    void setResolutionHeight(int height);
+    QString statusText() const { return m_statusText; }
+
+    void setTvDescriptionUrl(const QString &url);
+    QString renderedPath() const { return outputPath(); }
+    void rendererState(const QUrl &descriptionUrl, const std::function<void(const QString &)> &done);
+    void stopRenderer(const QUrl &descriptionUrl, const std::function<void(bool)> &done);
+    void fetchDescription(const QUrl &url,
+                          const std::function<void(bool, const QString &, const QString &, const QString &)> &done);
+
+    Q_INVOKABLE void addMedia();
+    Q_INVOKABLE void addTextSlide(const QString &title, const QString &text, int duration);
+    Q_INVOKABLE void removeItem(int index);
+    Q_INVOKABLE void moveItem(int index, int delta);
+    Q_INVOKABLE void setItemDuration(int index, int seconds);
+    Q_INVOKABLE void scan();
+    Q_INVOKABLE void setTvChosen(int index, bool chosen);
+    Q_INVOKABLE void render();
+    Q_INVOKABLE void startSignage();
+    Q_INVOKABLE void stopSignage();
+    Q_INVOKABLE void setMonitoring(bool active);
+
+    // Pure helpers, tested without any device or running ffmpeg.
+    static QString kindForPath(const QString &path);
+    static QStringList probeArgs(const QString &path);
+    static QStringList imageSegmentArgs(const QString &path, const QString &out, int duration, int w, int h);
+    static QStringList videoSegmentArgs(const QString &path, const QString &out, int durationCap, int w, int h,
+                                        bool hasAudio);
+    static QStringList textSegmentArgs(const QString &out, const QString &titleFile, const QString &bodyFile,
+                                       const QString &boldFont, const QString &regularFont, int duration, int w,
+                                       int h);
+    static QString concatListText(const QStringList &segments);
+    static QString fontFile(bool bold);
+    static QString mimeForUrl(const QUrl &url);
+    static QString protocolInfoFor(const QUrl &url, const QString &mimeOverride = {},
+                                   const QString &features = "*");
+    static QString didlMetadata(const QString &title, const QUrl &url, const QString &mimeOverride = {},
+                                const QString &features = "*");
+    static QByteArray soapEnvelope(const QString &action, const QString &inner);
+    static QString setUriInner(const QUrl &url, const QString &metadata);
+    static bool parseDescription(const QByteArray &xml, QString *name, QString *model, QString *control);
+    static QString transportStateFromXml(const QByteArray &xml);
+    static int upnpErrorCode(const QByteArray &xml);
+    static QString lanIpv4();
+
+signals:
+    void itemsChanged();
+    void tvsChanged();
+    void scanningChanged();
+    void renderingChanged();
+    void renderProgressChanged();
+    void signageChanged();
+    void serverChanged();
+    void resolutionChanged();
+    void statusChanged();
+    void scanFinished();
+    void renderFinished(bool ok);
+    void signageFinished(bool ok);
+
+private:
+    struct Item {
+        QString kind; // image, video, text
+        QString path; // empty for text
+        QString title;
+        QString text;
+        int duration = 8; // seconds; 0 = whole video
+        double probed = 0;
+        bool hasAudio = false;
+    };
+    struct Tv {
+        QString name;
+        QString model;
+        QString descriptionUrl;
+        QString controlUrl;
+        bool chosen = false;
+    };
+    struct Job {
+        QStringList args;
+        int itemIndex = -1;
+        double span = 0; // planned seconds this job covers, for progress
+    };
+    struct ActiveTv {
+        int tvIndex = -1;
+        QString controlUrl;
+        int failures = 0;
+    };
+    enum class State { Idle, Scanning, Ready, Working, Rendering, Rendered, Signage, Stopped, Error };
+    using ReplyCallback = std::function<void(bool, const QByteArray &, int)>;
+
+    void setState(State state, int errorCode = 0, const QString &errorArg = {});
+    void refreshStatus();
+    void rebuildItemsCache();
+    void rebuildTvsCache();
+    void savePlaylist();
+    QString appDir() const;
+    QString outputPath() const;
+    QString cacheDir() const;
+    void soapCall(const QString &controlUrl, const QString &action, const QString &inner, ReplyCallback callback);
+    void httpGet(const QUrl &url, ReplyCallback callback);
+    void probeMime(const QUrl &url, const std::function<void(const QString &, const QString &)> &done);
+    void finishScan();
+    void probeHosts();
+    void addMediaUrls(const QList<QUrl> &urls);
+    void buildSegments();
+    void handleJobFinished(int exitCode, QProcess::ExitStatus exitStatus);
+    void setAndPlay(const QString &controlUrl, const std::function<void(bool, int)> &done);
+    void startRender();
+    void runNextJob();
+    void finishRender(bool ok);
+    void beginSignage();
+    void startNextTv();
+    void castToTv(int tvIndex);
+    void playOnTv(const ActiveTv &tv);
+    void pollSignage();
+    void updatePollTimer();
+
+    FilePicker *m_picker = nullptr;
+    LoopServer *m_server = nullptr;
+    QNetworkAccessManager *m_net = nullptr;
+    QUdpSocket *m_ssdp = nullptr;
+    QTimer *m_ssdpTimer = nullptr;
+    QTimer *m_poll = nullptr;
+    QProcess *m_process = nullptr;
+
+    QString m_appDataDir;
+    QVector<Item> m_items;
+    QVariantList m_itemsCache;
+    QVector<Tv> m_tvs;
+    QVariantList m_tvsCache;
+    bool m_scanning = false;
+    bool m_monitoring = true;
+    QStringList m_scanQueue;
+    QList<QNetworkReply *> m_scanReplies;
+    int m_scanInFlight = 0;
+    bool m_scanIsSsdpPhase = false;
+    QStringList m_foundDescriptions;
+    QVector<Tv> m_scanResults;
+    bool m_segmentsBuilt = false;
+
+    bool m_rendering = false;
+    double m_renderProgress = 0;
+    QVector<Job> m_jobs;
+    int m_jobIndex = 0;
+    double m_plannedTotal = 0;
+    double m_plannedDone = 0;
+    QString m_ffmpegLog;
+    bool m_signageAfterRender = false;
+
+    bool m_signage = false;
+    QString m_serverUrl;
+    QString m_signageInner;
+    QVector<int> m_startQueue;
+    QVector<ActiveTv> m_active;
+    int m_startedCount = 0;
+    int m_lastCastError = 0;
+    bool m_polling = false;
+
+    int m_resolutionHeight = 720;
+    bool m_dirty = true;
+    State m_state = State::Idle;
+    int m_errorCode = 0;
+    QString m_errorArg;
+    QString m_statusText;
+};

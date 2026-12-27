@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Loop
+Name[da]=Loop
+Name[pt]=Loop
+Comment=Digital signage: play a looping playlist on the TVs
+Comment[da]=Digital skiltning: afspil en playlist i loop på TV'erne
+Comment[pt]=Sinalização digital: tocar uma playlist em loop nas TVs
+Exec=loop
+Icon=loop
+Terminal=false
+Categories=Utility;
+StartupWMClass=loop

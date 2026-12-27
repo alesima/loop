@@ -63,6 +63,16 @@ bool suffixIn(const QString &path, const QStringList &suffixes) {
     return suffixes.contains(QFileInfo(path).suffix().toLower());
 }
 
+// Ken Burns directions the render knows; anything else is a zoom in, which is
+// the direction a saved playlist gets when the key is missing or mistyped.
+QString normalizedKenBurnsDirection(const QString &direction) {
+    return direction == "out" || direction == "left" || direction == "right" ? direction : "in";
+}
+
+QString secondsText(double seconds) {
+    return QString::number(seconds, 'f', 3);
+}
+
 } // namespace
 
 Backend::Backend(FilePicker *picker, const QString &appDataDir, QObject *parent)
@@ -250,6 +260,25 @@ void Backend::setResolutionHeight(int height) {
     emit resolutionChanged();
 }
 
+void Backend::setFadeSeconds(double seconds) {
+    const double clamped = qBound(0.0, seconds, 5.0);
+    if (qAbs(clamped - m_fadeSeconds) < 0.001)
+        return;
+    m_fadeSeconds = clamped;
+    m_dirty = true;
+    emit settingsChanged();
+    savePlaylist();
+}
+
+void Backend::setKenBurns(bool enabled) {
+    if (enabled == m_kenBurns)
+        return;
+    m_kenBurns = enabled;
+    m_dirty = true;
+    emit settingsChanged();
+    savePlaylist();
+}
+
 // --- playlist -----------------------------------------------------------------
 
 QString Backend::appDir() const {
@@ -272,6 +301,10 @@ void Backend::loadPlaylist() {
     QFile file(appDir() + "/playlist.json");
     if (file.open(QIODevice::ReadOnly)) {
         const QJsonObject root = QJsonDocument::fromJson(file.readAll()).object();
+        // Playlists saved before transitions existed have neither key, so the
+        // one-second fade and photo motion simply become the defaults.
+        m_fadeSeconds = qBound(0.0, root.value("fadeSeconds").toDouble(1.0), 5.0);
+        m_kenBurns = root.value("kenBurns").toBool(true);
         for (const QJsonValue &value : root.value("items").toArray()) {
             const QJsonObject object = value.toObject();
             Item item;
@@ -280,11 +313,14 @@ void Backend::loadPlaylist() {
             item.title = object.value("title").toString();
             item.text = object.value("text").toString();
             item.duration = object.value("duration").toInt(8);
+            item.kenBurns = object.value("kenBurns").toBool(true);
+            item.kenBurnsDirection = normalizedKenBurnsDirection(object.value("kenBurnsDirection").toString());
             if (item.kind == "image" || item.kind == "video" || item.kind == "text")
                 m_items.append(item);
         }
     }
     loadPositions();
+    emit settingsChanged();
     m_dirty = !QFileInfo::exists(outputPath());
     rebuildItemsCache();
     if (m_state == State::Idle)
@@ -299,13 +335,18 @@ void Backend::savePlaylist() {
                                  {"path", item.path},
                                  {"title", item.title},
                                  {"text", item.text},
-                                 {"duration", item.duration}});
+                                 {"duration", item.duration},
+                                 {"kenBurns", item.kenBurns},
+                                 {"kenBurnsDirection", item.kenBurnsDirection}});
     }
     QSaveFile file(appDir() + "/playlist.json");
     file.setDirectWriteFallback(false);
     if (!file.open(QIODevice::WriteOnly))
         return;
-    file.write(QJsonDocument(QJsonObject{{"items", array}}).toJson(QJsonDocument::Indented));
+    file.write(QJsonDocument(QJsonObject{{"items", array},
+                                          {"fadeSeconds", m_fadeSeconds},
+                                          {"kenBurns", m_kenBurns}})
+                   .toJson(QJsonDocument::Indented));
     file.commit();
 }
 
@@ -324,6 +365,8 @@ void Backend::rebuildItemsCache() {
                                  {"text", item.text},
                                  {"path", item.path},
                                  {"duration", item.duration},
+                                 {"kenBurns", item.kenBurns},
+                                 {"kenBurnsDirection", item.kenBurnsDirection},
                                  {"missing", item.kind != "text" && !QFileInfo::exists(item.path)}});
     }
     m_itemsCache = cache;
@@ -436,6 +479,39 @@ void Backend::setItemDuration(int index, int seconds) {
     m_dirty = true;
     rebuildItemsCache();
     savePlaylist();
+}
+
+void Backend::setItemKenBurns(int index, bool enabled) {
+    if (index < 0 || index >= m_items.size() || m_items.at(index).kind != "image")
+        return;
+    Item &item = m_items[index];
+    if (item.kenBurns == enabled)
+        return;
+    item.kenBurns = enabled;
+    m_dirty = true;
+    rebuildItemsCache();
+    savePlaylist();
+}
+
+void Backend::setItemKenBurnsDirection(int index, const QString &direction) {
+    if (index < 0 || index >= m_items.size() || m_items.at(index).kind != "image")
+        return;
+    Item &item = m_items[index];
+    const QString normalized = normalizedKenBurnsDirection(direction);
+    if (item.kenBurnsDirection == normalized)
+        return;
+    item.kenBurnsDirection = normalized;
+    m_dirty = true;
+    rebuildItemsCache();
+    savePlaylist();
+}
+
+void Backend::cycleItemKenBurnsDirection(int index) {
+    if (index < 0 || index >= m_items.size() || m_items.at(index).kind != "image")
+        return;
+    static const QStringList directions{"in", "out", "left", "right"};
+    const int current = directions.indexOf(normalizedKenBurnsDirection(m_items.at(index).kenBurnsDirection));
+    setItemKenBurnsDirection(index, directions.value((current + 1) % directions.size()));
 }
 
 void Backend::loadPositions() {
@@ -688,16 +764,62 @@ QStringList Backend::probeArgs(const QString &path) {
             "default=noprint_wrappers=1", path};
 }
 
+QString Backend::kenBurnsFilter(int w, int h, int durationSeconds, const QString &direction) {
+    // The photo is scaled to twice the output size before zoompan crops it:
+    // zooming straight from a small original makes the crop window jump in
+    // whole pixels, and the drift looks like jitter. The 12% drift over the
+    // whole item is slow enough to read as stillness with life in it.
+    const int frames = qMax(1, durationSeconds) * 30;
+    const QString progress = QStringLiteral("on/") + QString::number(qMax(1, frames - 1));
+    const QString zoomed = QStringLiteral("1.12");
+    const QString centeredX = QStringLiteral("(iw-iw/zoom)/2");
+    QString zoom;
+    QString x = centeredX;
+    const QString normalized = normalizedKenBurnsDirection(direction);
+    if (normalized == "out") {
+        zoom = zoomed + "-" + QStringLiteral("0.12*") + progress;
+    } else if (normalized == "left") {
+        zoom = zoomed;
+        x = QStringLiteral("(iw-iw/zoom)*(1-") + progress + ")";
+    } else if (normalized == "right") {
+        zoom = zoomed;
+        x = QStringLiteral("(iw-iw/zoom)*") + progress;
+    } else {
+        zoom = QStringLiteral("1+0.12*") + progress;
+    }
+    const int wide = w * 2;
+    const int tall = h * 2;
+    return "[0:v]scale=" + QString::number(wide) + ':' + QString::number(tall)
+           + ":force_original_aspect_ratio=decrease,pad=" + QString::number(wide) + ':' + QString::number(tall)
+           + ":(ow-iw)/2:(oh-ih)/2,zoompan=z='" + zoom + "':x='" + x
+           + "':y='(ih-ih/zoom)/2':d=" + QString::number(frames) + ":fps=30:s=" + QString::number(w) + 'x'
+           + QString::number(h) + ",format=yuv420p[v]";
+}
+
 QStringList Backend::imageSegmentArgs(const QString &path, const QString &out, int duration, int w, int h) {
+    return imageSegmentArgs(path, out, duration, w, h, false, "in");
+}
+
+QStringList Backend::imageSegmentArgs(const QString &path, const QString &out, int duration, int w, int h,
+                                      bool kenBurns, const QString &kenBurnsDirection) {
     // Every segment carries a silent AAC track: the concat demuxer keeps only
     // the streams all segments share, so a silent segment would strip the
     // audio from the whole loop.
-    return {"-y", "-loop", "1", "-framerate", "30", "-t", QString::number(duration), "-i", path,
-            "-f",            "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
-            "-filter_complex", "[0:v]" + videoFilterChain(w, h) + "[v];[1:a]aresample=48000[a]",
-            "-map",          "[v]", "-map", "[a]", "-c:v", "libx264", "-profile:v", "main",
-            "-level",        "4.1", "-preset", "veryfast", "-crf", "20",
-            "-c:a",          "aac", "-b:a", "128k", "-shortest", out};
+    if (!kenBurns) {
+        return {"-y", "-loop", "1", "-framerate", "30", "-t", QString::number(duration), "-i", path,
+                "-f",            "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
+                "-filter_complex", "[0:v]" + videoFilterChain(w, h) + "[v];[1:a]aresample=48000[a]",
+                "-map",          "[v]", "-map", "[a]", "-c:v", "libx264", "-profile:v", "main",
+                "-level",        "4.1", "-preset", "veryfast", "-crf", "20",
+                "-c:a",          "aac", "-b:a", "128k", "-shortest", out};
+    }
+    // One still in, exactly duration*30 zoompan frames out; -shortest then
+    // stops the silent track at the same place the looped input did.
+    return {"-y", "-i", path, "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
+            "-filter_complex", kenBurnsFilter(w, h, duration, kenBurnsDirection) + ";[1:a]aresample=48000[a]",
+            "-map",            "[v]", "-map", "[a]", "-c:v", "libx264", "-profile:v", "main",
+            "-level",          "4.1", "-preset", "veryfast", "-crf", "20",
+            "-c:a",            "aac", "-b:a", "128k", "-shortest", out};
 }
 
 QStringList Backend::videoSegmentArgs(const QString &path, const QString &out, int durationCap, int w, int h,
@@ -754,6 +876,78 @@ QString Backend::concatListText(const QStringList &segments) {
     for (const QString &segment : segments)
         text += "file '" + QString(segment).replace('\'', "'\\''") + "'\n";
     return text;
+}
+
+double Backend::effectiveFadeSeconds(const QVector<double> &durations, double fadeSeconds) {
+    if (durations.size() < 2 || fadeSeconds <= 0)
+        return 0;
+    // One fade length for every boundary keeps the xfade offsets honest: the
+    // first item must contain its fade-out, the last its fade-in, and a
+    // middle item both, so its half is the cap. A short item therefore
+    // shortens every fade in the loop rather than breaking the chain.
+    double fade = qBound(0.0, fadeSeconds, 5.0);
+    fade = qMin(fade, qMax(0.0, durations.first()));
+    fade = qMin(fade, qMax(0.0, durations.last()));
+    for (int i = 1; i + 1 < durations.size(); ++i)
+        fade = qMin(fade, qMax(0.0, durations.at(i)) / 2);
+    return fade;
+}
+
+double Backend::plannedLoopDuration(const QVector<double> &durations, double fadeSeconds) {
+    double total = 0;
+    for (const double duration : durations)
+        total += qMax(0.0, duration);
+    // Each boundary overlaps once, so the loop is the sum less one fade per
+    // boundary — the duration the rendered file actually has.
+    const int boundaries = qMax(0, durations.size() - 1);
+    return total - boundaries * effectiveFadeSeconds(durations, fadeSeconds);
+}
+
+QStringList Backend::xfadeJoinArgs(const QStringList &segments, const QVector<double> &durations,
+                                   double fadeSeconds, const QString &out, int w, int h) {
+    if (segments.size() != durations.size() || segments.size() < 2)
+        return {};
+    const double fade = effectiveFadeSeconds(durations, fadeSeconds);
+    if (fade <= 0)
+        return {};
+    QStringList args = {"-y"};
+    for (const QString &segment : segments)
+        args += {"-i", segment};
+    QStringList filter;
+    for (int i = 0; i < segments.size(); ++i) {
+        // Every input is brought to the same size, frame rate, timebase, and
+        // pixel format first, which is what xfade needs to blend them.
+        filter << '[' + QString::number(i)
+                      + ":v]scale=" + QString::number(w) + ':' + QString::number(h)
+                      + ":flags=bicubic,fps=30,settb=AVTB,format=yuv420p[v" + QString::number(i) + ']';
+        filter << '[' + QString::number(i)
+                      + ":a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a" + QString::number(i)
+                      + ']';
+    }
+    QString video = QStringLiteral("v0");
+    QString audio = QStringLiteral("a0");
+    double elapsed = qMax(0.0, durations.first());
+    for (int i = 1; i < segments.size(); ++i) {
+        const QString videoNext = QStringLiteral("xv") + QString::number(i);
+        const QString audioNext = QStringLiteral("xa") + QString::number(i);
+        filter << '[' + video + "][v" + QString::number(i) + "]xfade=transition=fade:duration="
+                      + secondsText(fade) + ":offset=" + secondsText(elapsed - fade) + '[' + videoNext + ']';
+        // Audio crosses at the same boundaries and lands on the same
+        // normalised 48 kHz stereo the segments were rendered with, so a
+        // boundary never clicks, drifts, or changes loudness format.
+        filter << '[' + audio + "][a" + QString::number(i) + "]acrossfade=d=" + secondsText(fade) + '['
+                      + audioNext + ']';
+        video = videoNext;
+        audio = audioNext;
+        elapsed += qMax(0.0, durations.at(i)) - fade;
+    }
+    // xfade's own format negotiation hands the encoder a 4:4:4 frame, which
+    // H.264 Main refuses, so the pixel format is forced again after the chain.
+    filter << '[' + video + "]format=yuv420p[v]";
+    args += {"-filter_complex", filter.join(';'), "-map", "[v]", "-map", '[' + audio + ']', "-c:v", "libx264",
+             "-profile:v", "main", "-level", "4.1", "-preset", "veryfast", "-crf", "20", "-c:a", "aac", "-b:a",
+             "128k", "-ar", "48000", "-ac", "2", "-movflags", "+faststart", out};
+    return args;
 }
 
 // --- network primitives ---------------------------------------------------------
@@ -997,6 +1191,7 @@ void Backend::buildSegments() {
     const int w = m_resolutionHeight >= 1080 ? 1920 : 1280;
     const int h = m_resolutionHeight >= 1080 ? 1080 : 720;
     QStringList segments;
+    QVector<double> durations;
     for (int i = 0; i < m_items.size(); ++i) {
         const Item &item = m_items.at(i);
         const QString segment = cacheDir() + QStringLiteral("/seg-%1.mp4").arg(i);
@@ -1005,7 +1200,8 @@ void Backend::buildSegments() {
         QStringList args;
         if (item.kind == "image") {
             effective = item.duration;
-            args = imageSegmentArgs(item.path, segment, item.duration, w, h);
+            args = imageSegmentArgs(item.path, segment, item.duration, w, h,
+                                    m_kenBurns && item.kenBurns, item.kenBurnsDirection);
         } else if (item.kind == "video") {
             const double cap = item.duration;
             const double probed = item.probed > 0 ? item.probed : cap;
@@ -1027,14 +1223,24 @@ void Backend::buildSegments() {
             args = textSegmentArgs(segment, titleFile, bodyFile, fontFile(true), fontFile(false),
                                    item.duration, w, h);
         }
+        durations.append(effective);
         m_plannedTotal += effective;
         m_jobs.append(Job{args, i, effective});
+    }
+    const QString tmpOut = outputPath() + ".tmp.mp4";
+    if (effectiveFadeSeconds(durations, m_fadeSeconds) > 0) {
+        // Fading re-encodes the joined loop instead of copying it, which is
+        // the slow step; giving it the loop's own duration as its span keeps
+        // the progress bar moving through it rather than sitting at 100%.
+        const double loopDuration = plannedLoopDuration(durations, m_fadeSeconds);
+        m_plannedTotal += loopDuration;
+        m_jobs.append(Job{xfadeJoinArgs(segments, durations, m_fadeSeconds, tmpOut, w, h), -1, loopDuration});
+        return;
     }
     const QString listFile = cacheDir() + "/concat.txt";
     QFile listHandle(listFile);
     if (listHandle.open(QIODevice::WriteOnly))
         listHandle.write(concatListText(segments).toUtf8());
-    const QString tmpOut = outputPath() + ".tmp.mp4";
     m_jobs.append(Job{{"-y", "-f", "concat", "-safe", "0", "-i", listFile, "-c", "copy",
                        "-movflags", "+faststart", tmpOut},
                       -1, 0});

@@ -32,6 +32,8 @@ class Backend : public QObject {
     Q_PROPERTY(bool signageActive READ signageActive NOTIFY signageChanged)
     Q_PROPERTY(QString serverUrl READ serverUrl NOTIFY serverChanged)
     Q_PROPERTY(int resolutionHeight READ resolutionHeight WRITE setResolutionHeight NOTIFY resolutionChanged)
+    Q_PROPERTY(double fadeSeconds READ fadeSeconds WRITE setFadeSeconds NOTIFY settingsChanged)
+    Q_PROPERTY(bool kenBurns READ kenBurns WRITE setKenBurns NOTIFY settingsChanged)
     Q_PROPERTY(QString statusText READ statusText NOTIFY statusChanged)
 
 public:
@@ -51,6 +53,10 @@ public:
     QString serverUrl() const { return m_serverUrl; }
     int resolutionHeight() const { return m_resolutionHeight; }
     void setResolutionHeight(int height);
+    double fadeSeconds() const { return m_fadeSeconds; }
+    void setFadeSeconds(double seconds);
+    bool kenBurns() const { return m_kenBurns; }
+    void setKenBurns(bool enabled);
     QString statusText() const { return m_statusText; }
 
     void setTvDescriptionUrl(const QString &url);
@@ -67,6 +73,9 @@ public:
     Q_INVOKABLE void removeItem(int index);
     Q_INVOKABLE void moveItem(int index, int delta);
     Q_INVOKABLE void setItemDuration(int index, int seconds);
+    Q_INVOKABLE void setItemKenBurns(int index, bool enabled);
+    Q_INVOKABLE void setItemKenBurnsDirection(int index, const QString &direction);
+    Q_INVOKABLE void cycleItemKenBurnsDirection(int index);
     Q_INVOKABLE void scan();
     Q_INVOKABLE void setTvChosen(int index, bool chosen);
     Q_INVOKABLE void render();
@@ -78,6 +87,13 @@ public:
     static QString kindForPath(const QString &path);
     static QStringList probeArgs(const QString &path);
     static QStringList imageSegmentArgs(const QString &path, const QString &out, int duration, int w, int h);
+    static QStringList imageSegmentArgs(const QString &path, const QString &out, int duration, int w, int h,
+                                        bool kenBurns, const QString &kenBurnsDirection);
+    static QString kenBurnsFilter(int w, int h, int durationSeconds, const QString &direction);
+    static QStringList xfadeJoinArgs(const QStringList &segments, const QVector<double> &durations,
+                                     double fadeSeconds, const QString &out, int w, int h);
+    static double effectiveFadeSeconds(const QVector<double> &durations, double fadeSeconds);
+    static double plannedLoopDuration(const QVector<double> &durations, double fadeSeconds);
     static QStringList videoSegmentArgs(const QString &path, const QString &out, int durationCap, int w, int h,
                                         bool hasAudio);
     static QStringList textSegmentArgs(const QString &out, const QString &titleFile, const QString &bodyFile,
@@ -109,6 +125,7 @@ signals:
     void signageChanged();
     void serverChanged();
     void resolutionChanged();
+    void settingsChanged();
     void statusChanged();
     void scanFinished();
     void renderFinished(bool ok);
@@ -123,6 +140,8 @@ private:
         int duration = 8; // seconds; 0 = whole video
         double probed = 0;
         bool hasAudio = false;
+        bool kenBurns = true; // images only: this photo drifts when the playlist allows it
+        QString kenBurnsDirection = "in"; // in, out, left, or right
     };
     struct Tv {
         QString name;
@@ -226,6 +245,8 @@ private:
     bool m_polling = false;
 
     int m_resolutionHeight = 720;
+    double m_fadeSeconds = 1.0; // playlist transition; 0 = hard cut, the old concat path
+    bool m_kenBurns = true; // playlist-wide master switch for photo motion
     bool m_dirty = true;
     State m_state = State::Idle;
     int m_errorCode = 0;

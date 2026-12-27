@@ -6,12 +6,14 @@
 #include <QJsonObject>
 #include <QLocalServer>
 #include <QLocalSocket>
+#include <QProcess>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickItem>
 #include <QQuickStyle>
 #include <QQuickWindow>
 #include <QRegularExpression>
+#include <QStandardPaths>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QTemporaryDir>
@@ -28,6 +30,22 @@ namespace {
 bool write(const QString &path, const QByteArray &contents) {
     QFile file(path);
     return file.open(QIODevice::WriteOnly) && file.write(contents) == contents.size();
+}
+
+// A real, tiny rendered loop at path, so a window opened on a playlist
+// whose loop.mp4 is current drives the preview player with media it can
+// actually decode, the way a render() would leave it.
+bool renderTinyLoop(const QString &path) {
+    const QString ffmpeg = QStandardPaths::findExecutable("ffmpeg");
+    if (ffmpeg.isEmpty())
+        return false;
+    QProcess render;
+    render.setProgram(ffmpeg);
+    render.setArguments({"-y", "-f", "lavfi", "-i", "color=c=0x2050a0:s=320x180:r=10:d=3", "-f", "lavfi",
+                         "-i", "anullsrc=channel_layout=stereo:sample_rate=48000", "-shortest", "-c:v",
+                         "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", path});
+    render.start();
+    return render.waitForFinished(30000) && render.exitCode() == 0;
 }
 
 int lines(const QString &path) {
@@ -162,8 +180,11 @@ struct FakeTv {
 class FakePicker : public FilePicker {
 public:
     void openMedia() override { opened = true; }
+    void openFolder() override { folderOpened = true; }
     void select(const QList<QUrl> &urls) { emit mediaSelected(urls); }
+    void selectFolder(const QString &path) { emit folderSelected(path); }
     bool opened = false;
+    bool folderOpened = false;
 };
 
 QJsonObject readCatalog(const QString &path) {
@@ -319,6 +340,148 @@ private slots:
         QCOMPARE(backend.items().first().toMap().value("kind").toString(), QString("image"));
         QCOMPARE(Backend::kindForPath("clip.MKV"), QString("video"));
         QCOMPARE(Backend::kindForPath("song.mp3"), QString());
+    }
+
+    void watchPlanMapsFilesToItems() {
+        // The mapping, with no filesystem and no watcher: these are just
+        // names, and the plan is the only thing being tested.
+        const QStringList present = Backend::supportedWatchPaths(
+            {"/media/owned.jpg", "/media/clip.mp4", "/media/clip.mp4", "/media/new.PNG", "/media/notes.txt",
+             "/media/song.mp3", "/media/.hidden.jpg", "/media/z-last.jpg", "/media/a-first.jpg",
+             "/media/sub/b-mid.jpg"});
+        QCOMPARE(present, QStringList({"/media/a-first.jpg", "/media/sub/b-mid.jpg", "/media/clip.mp4",
+                                       "/media/new.PNG", "/media/owned.jpg", "/media/z-last.jpg"}));
+
+        const QVector<Backend::WatchRef> current = {
+            {"/media/manual.jpg", false}, {"/media/owned.jpg", true}, {"/media/gone.jpg", true},
+            {"/media/clip.mp4", true}};
+        const Backend::WatchPlan plan = Backend::watchPlan(current, present + QStringList{"/media/gone.txt"});
+        // Only the folder-owned item whose file is gone leaves; the manual
+        // item stays even though its file is not in the folder at all.
+        QCOMPARE(plan.removePaths, QStringList{"/media/gone.jpg"});
+        // Newcomers join at the end, in filename order within the batch.
+        QCOMPARE(plan.addPaths, QStringList({"/media/a-first.jpg", "/media/sub/b-mid.jpg", "/media/new.PNG",
+                                             "/media/z-last.jpg"}));
+        // A file already in by hand is adopted, not duplicated.
+        QCOMPARE(plan.adoptPaths, QStringList({"/media/clip.mp4", "/media/owned.jpg"}));
+
+        const Backend::WatchPlan emptied = Backend::watchPlan(current, {});
+        QCOMPARE(emptied.removePaths,
+                 QStringList({"/media/owned.jpg", "/media/gone.jpg", "/media/clip.mp4"}));
+        QVERIFY(emptied.addPaths.isEmpty());
+        QVERIFY(emptied.adoptPaths.isEmpty());
+    }
+
+    void watchFolderSyncsPlaylist() {
+        QTemporaryDir dir, media;
+        {
+            Backend backend(nullptr, dir.path());
+            backend.loadPlaylist();
+            backend.addTextSlide("Sale", "Half price", 6);
+            QVERIFY(write(media.filePath("b.jpg"), "b"));
+            QVERIFY(write(media.filePath("a.mp4"), "a"));
+            QVERIFY(write(media.filePath("notes.txt"), "n"));
+            backend.setWatchFolder(media.path());
+            QVERIFY(backend.watchFolderEnabled());
+            // The text slide stays put; the folder's files append in name
+            // order, supported types only.
+            QTRY_COMPARE_WITH_TIMEOUT(backend.items().size(), 3, 10000);
+            QCOMPARE(backend.items().at(1).toMap().value("title").toString(), QString("a.mp4"));
+            QCOMPARE(backend.items().at(1).toMap().value("watch").toBool(), true);
+            QCOMPARE(backend.items().at(2).toMap().value("kind").toString(), QString("image"));
+
+            QVERIFY(write(media.filePath("c.jpg"), "c"));
+            QTRY_COMPARE_WITH_TIMEOUT(backend.items().size(), 4, 10000);
+            QCOMPARE(backend.items().last().toMap().value("title").toString(), QString("c.jpg"));
+
+            QVERIFY(QFile::remove(media.filePath("b.jpg")));
+            QTRY_COMPARE_WITH_TIMEOUT(backend.items().size(), 3, 10000);
+            QCOMPARE(backend.items().last().toMap().value("title").toString(), QString("c.jpg"));
+        }
+
+        Backend reloaded(nullptr, dir.path());
+        reloaded.loadPlaylist();
+        QCOMPARE(reloaded.items().size(), 3);
+        QCOMPARE(reloaded.watchFolder(), media.path());
+        QVERIFY(reloaded.watchFolderEnabled());
+        QCOMPARE(reloaded.items().at(1).toMap().value("watch").toBool(), true);
+
+        // Off means off: removals in the folder leave the playlist alone.
+        reloaded.setWatchFolderEnabled(false);
+        QVERIFY(reloaded.watchStatusText().startsWith("Watch folder is off:"));
+        QVERIFY(QFile::remove(media.filePath("a.mp4")));
+        QTest::qWait(1300);
+        QCOMPARE(reloaded.items().size(), 3);
+
+        // Back on, the folder is the truth again.
+        reloaded.setWatchFolderEnabled(true);
+        QTRY_COMPARE_WITH_TIMEOUT(reloaded.items().size(), 2, 10000);
+
+        // Clearing the folder keeps its items, as a manual playlist.
+        reloaded.setWatchFolder("");
+        QVERIFY(reloaded.watchFolder().isEmpty());
+        QVERIFY(!reloaded.watchFolderEnabled());
+        for (const QVariant &value : reloaded.items())
+            QVERIFY(!value.toMap().value("watch").toBool());
+    }
+
+    void watchFolderReportsEmptyAndUnavailable() {
+        QTemporaryDir dir, media;
+        Backend backend(nullptr, dir.path());
+        backend.loadPlaylist();
+        backend.addTextSlide("Sale", "Half price", 6);
+        backend.setWatchFolder(media.path());
+        QTRY_VERIFY_WITH_TIMEOUT(backend.watchStatusText().startsWith("Watch folder is empty:"), 10000);
+        QVERIFY(!backend.watchFolderProblem());
+        QCOMPARE(backend.items().size(), 1);
+
+        backend.setWatchFolder(media.path() + "/missing");
+        QTRY_VERIFY_WITH_TIMEOUT(backend.watchStatusText().startsWith("Watch folder is unavailable:"), 10000);
+        QVERIFY(backend.watchFolderProblem());
+        // Reporting only: what is showing goes on showing.
+        QCOMPARE(backend.items().size(), 1);
+    }
+
+    void watchFolderChangeRendersAndReplays() {
+        // ffmpeg is a hard dependency of the app itself, so its absence
+        // should fail here, not pass quietly.
+        QVERIFY2(!QStandardPaths::findExecutable("ffmpeg").isEmpty(), "ffmpeg not found");
+        QVERIFY2(!QStandardPaths::findExecutable("ffprobe").isEmpty(), "ffprobe not found");
+        QTemporaryDir dir, media;
+        // A 1x1 PNG, so the renders below need no font and no image plugin.
+        const QByteArray png = QByteArray::fromBase64(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg==");
+        QVERIFY(!png.isEmpty());
+        FakePicker picker;
+        {
+            Backend backend(&picker, dir.path());
+            backend.loadPlaylist();
+            QVERIFY(write(dir.filePath("first.png"), png));
+            picker.select({QUrl::fromLocalFile(dir.filePath("first.png"))});
+            QCOMPARE(backend.items().size(), 1);
+        }
+        QVERIFY(write(dir.filePath("loop.mp4"), "rendered-loop-bytes"));
+        FakeTv tv;
+        QVERIFY(tv.start());
+        Backend backend(&picker, dir.path());
+        backend.loadPlaylist();
+        backend.setTvDescriptionUrl(tv.descriptionUrl());
+        backend.setWatchFolder(media.path());
+        QTRY_VERIFY_WITH_TIMEOUT(backend.watchStatusText().startsWith("Watch folder is empty:"), 10000);
+        backend.startSignage();
+        QTRY_VERIFY_WITH_TIMEOUT(backend.signageActive(), 10000);
+        tv.actions.clear();
+
+        // Dropping a file in the folder, with nobody touching a button,
+        // renders the new loop and replays it on the TV.
+        QVERIFY(write(media.filePath("second.png"), png));
+        QTRY_COMPARE_WITH_TIMEOUT(backend.items().size(), 2, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(tv.actions.count("Play") >= 1, 60000);
+        QVERIFY(backend.signageActive());
+        QVERIFY(!backend.rendering());
+
+        backend.stopSignage();
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.signageActive(), 10000);
     }
 
     void segmentBuildersShapeFfmpegArgs() {
@@ -741,7 +904,7 @@ private slots:
         Backend backend(&picker, dir.path());
         backend.loadPlaylist();
         backend.addTextSlide("Sale", "Half price today", 6);
-        QVERIFY(write(dir.filePath("loop.mp4"), "rendered-loop-bytes"));
+        QVERIFY(renderTinyLoop(dir.filePath("loop.mp4")));
         backend.loadPlaylist();
         FakeTv tv;
         QVERIFY(tv.start());
@@ -792,6 +955,24 @@ private slots:
         QMetaObject::invokeMethod(dialog, "accept");
         QTRY_COMPARE(backend.items().size(), 2);
 
+        // The watch row: Choose folder goes through the picker, and the
+        // checkbox turns watching off.
+        QVERIFY(QDir(dir.path()).mkpath("watch"));
+        auto *watchButton = item(window->contentItem(), "watchFolderButton");
+        QVERIFY(watchButton);
+        QVERIFY(QMetaObject::invokeMethod(watchButton, "clicked"));
+        QTRY_VERIFY(picker.folderOpened);
+        picker.selectFolder(dir.filePath("watch"));
+        QTRY_COMPARE(backend.watchFolder(), dir.filePath("watch"));
+        auto *watchCheck = item(window->contentItem(), "watchFolderCheck");
+        QVERIFY(watchCheck);
+        QTRY_VERIFY(watchCheck->property("checked").toBool());
+        // toggle() alone would not fire `toggled` (that is for real clicks,
+        // which offscreen mouse events do not reach): drive both halves.
+        QVERIFY(QMetaObject::invokeMethod(watchCheck, "toggle"));
+        QVERIFY(QMetaObject::invokeMethod(watchCheck, "toggled"));
+        QTRY_VERIFY(!backend.watchFolderEnabled());
+
         auto *stopButton = item(window->contentItem(), "stopButton");
         QVERIFY(stopButton);
         QVERIFY(QMetaObject::invokeMethod(stopButton, "clicked"));
@@ -830,6 +1011,89 @@ private slots:
         // A Material popup animates out: `opened` drops at once, `visible` after.
         QTest::keyClick(window, Qt::Key_Escape);
         QTRY_VERIFY(!help->property("visible").toBool());
+
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        QCoreApplication::removeTranslator(&translator);
+    }
+
+    void previewSwapsBetweenEmptyStateAndPlayer() {
+        // MediaPlayer.PlaybackState, as an int: stopped, playing, paused.
+        const int playingState = 1, pausedState = 2;
+        QTemporaryDir dir;
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+        Backend backend(nullptr, dir.path());
+        backend.loadPlaylist();
+        backend.addTextSlide("Sale", "Half price today", 6);
+        QVERIFY(!backend.previewAvailable());
+        QVERIFY(backend.previewUrl().isEmpty());
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        // No rendered loop yet: the empty state, and the player is not even
+        // created — the Loader only mounts Preview.qml for a current loop.
+        auto *empty = item(window->contentItem(), "previewEmpty");
+        auto *loader = item(window->contentItem(), "previewLoader");
+        QVERIFY(empty && loader);
+        QTRY_VERIFY(empty->property("visible").toBool());
+        QVERIFY(!loader->property("active").toBool());
+        QVERIFY(loader->property("item").isNull());
+        QVERIFY(item(window->contentItem(), "previewPlayButton") == nullptr);
+
+        // A real rendered loop, left where render() leaves loop.mp4.
+        QVERIFY(renderTinyLoop(dir.filePath("loop.mp4")));
+        backend.loadPlaylist();
+        QVERIFY(backend.previewAvailable());
+        QVERIFY(backend.previewUrl() == QUrl::fromLocalFile(dir.filePath("loop.mp4")));
+
+        QTRY_VERIFY_WITH_TIMEOUT(!empty->property("visible").toBool(), 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(loader->property("active").toBool() && !loader->property("item").isNull(), 8000);
+        auto *playButton = item(window->contentItem(), "previewPlayButton");
+        QVERIFY(playButton);
+        auto *player = window->findChild<QObject *>("previewPlayer");
+        QVERIFY(player);
+        QTRY_COMPARE_WITH_TIMEOUT(player->property("playbackState").toInt(), playingState, 8000);
+        QTRY_VERIFY(player->property("duration").toLongLong() > 2000);
+        QTRY_COMPARE(playButton->property("text").toString(), QString("Pause"));
+
+        // Pause stops it where it is; the button offers Play again.
+        QVERIFY(QMetaObject::invokeMethod(playButton, "clicked"));
+        QTRY_COMPARE_WITH_TIMEOUT(player->property("playbackState").toInt(), pausedState, 8000);
+        QTRY_COMPARE(playButton->property("text").toString(), QString("Play"));
+
+        // Scrubbing the slider seeks the player.
+        auto *scrub = item(window->contentItem(), "previewScrub");
+        QVERIFY(scrub);
+        QTRY_VERIFY(scrub->property("to").toDouble() > 2000);
+        scrub->setProperty("value", 2000.0);
+        QVERIFY(QMetaObject::invokeMethod(scrub, "moved"));
+        QTRY_VERIFY(player->property("position").toLongLong() >= 1500);
+
+        // Play resumes from there.
+        QVERIFY(QMetaObject::invokeMethod(playButton, "clicked"));
+        QTRY_COMPARE_WITH_TIMEOUT(player->property("playbackState").toInt(), playingState, 8000);
+
+        // Editing the playlist makes the rendered loop stale: the preview
+        // goes back to the empty state and the player is unloaded.
+        backend.addTextSlide("New", "Changed after rendering", 4);
+        QTRY_VERIFY(!backend.previewAvailable());
+        QTRY_VERIFY(empty->property("visible").toBool());
+        QTRY_VERIFY(loader->property("item").isNull());
+        QTRY_VERIFY_WITH_TIMEOUT(item(window->contentItem(), "previewPlayButton") == nullptr, 8000);
 
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);

@@ -8,6 +8,7 @@
 #include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
+#include <QFileSystemWatcher>
 #include <QHostAddress>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -63,6 +64,12 @@ bool suffixIn(const QString &path, const QStringList &suffixes) {
     return suffixes.contains(QFileInfo(path).suffix().toLower());
 }
 
+// A watch-folder path as the playlist keeps it: absolute and cleaned, so the
+// same file spelled two ways is still the same item. Pure string work.
+QString cleanWatchPath(const QString &path) {
+    return path.isEmpty() ? QString() : QDir::cleanPath(QFileInfo(path).absoluteFilePath());
+}
+
 } // namespace
 
 Backend::Backend(FilePicker *picker, const QString &appDataDir, QObject *parent)
@@ -78,6 +85,16 @@ Backend::Backend(FilePicker *picker, const QString &appDataDir, QObject *parent)
     m_clockTimer->setSingleShot(true);
     connect(m_clockTimer, &QTimer::timeout, this, [this] { checkClockRefresh(); });
     m_server = new LoopServer(this);
+    m_watchWatcher = new QFileSystemWatcher(this);
+    m_watchTimer = new QTimer(this);
+    m_watchTimer->setSingleShot(true);
+    m_watchTimer->setInterval(1000);
+    connect(m_watchWatcher, &QFileSystemWatcher::directoryChanged, this, [this] {
+        // A burst of drops into the folder is one change, not many renders.
+        if (m_watchFolderEnabled && !m_watchFolder.isEmpty())
+            m_watchTimer->start(1000);
+    });
+    connect(m_watchTimer, &QTimer::timeout, this, [this] { syncWatchFolder(); });
     m_process = new QProcess(this);
     connect(m_process, &QProcess::finished, this,
             [this](int code, QProcess::ExitStatus status) { handleJobFinished(code, status); });
@@ -107,6 +124,9 @@ Backend::Backend(FilePicker *picker, const QString &appDataDir, QObject *parent)
     if (m_picker) {
         connect(m_picker, &FilePicker::mediaSelected, this, [this](const QList<QUrl> &urls) {
             addMediaUrls(urls);
+        });
+        connect(m_picker, &FilePicker::folderSelected, this, [this](const QString &path) {
+            setWatchFolder(path);
         });
         connect(m_picker, &FilePicker::failed, this,
                 [this](const QString &) { setState(State::Error, 0); });
@@ -230,8 +250,24 @@ void Backend::refreshStatus() {
     }
 }
 
+QUrl Backend::previewUrl() const {
+    return m_previewAvailable ? QUrl::fromLocalFile(outputPath()) : QUrl();
+}
+
+void Backend::refreshPreview() {
+    // The preview shows the rendered loop itself, so it only exists while
+    // that file is current: a playlist edit (or a render in flight) makes
+    // the file stale, and playing it back would hide exactly the mistakes
+    // the preview is there to catch.
+    const bool now = !m_rendering && !m_dirty && QFileInfo::exists(outputPath());
+    if (now == m_previewAvailable)
+        return;
+    m_previewAvailable = now;
+    emit previewChanged();
+}
+
 void Backend::updatePollTimer() {
-    if (m_monitoring && m_signage) {
+    if (m_monitoring && m_signage && !m_startingSignage) {
         if (!m_poll->isActive())
             m_poll->start();
         scheduleClockTimer();
@@ -253,6 +289,7 @@ void Backend::setResolutionHeight(int height) {
     m_resolutionHeight = clamped;
     m_dirty = true;
     emit resolutionChanged();
+    refreshPreview();
 }
 
 // --- playlist -----------------------------------------------------------------
@@ -293,13 +330,28 @@ void Backend::loadPlaylist() {
             item.dateFormat = object.value("dateFormat").toString();
             item.refreshSec = object.value("refresh").toInt(0);
             item.duration = object.value("duration").toInt(8);
+            item.fromWatch = object.value("watch").toBool();
             if (item.kind == "image" || item.kind == "video" || item.kind == "text" || item.kind == "clock")
                 m_items.append(item);
         }
+        m_watchFolder = cleanWatchPath(root.value("watchFolder").toString());
+        m_watchFolderEnabled = root.value("watchFolderEnabled").toBool();
     }
+    if (m_watchFolder.isEmpty())
+        m_watchFolderEnabled = false;
+    // A fresh load re-baselines the folder: the first sync after it adopts
+    // what is there without counting it as a change worth a re-render.
+    m_watchSeen.clear();
+    m_watchApplied.clear();
+    m_watchSyncPending = false;
+    m_watchState = m_watchFolderEnabled ? WatchState::Watching : WatchState::Off;
+    configureWatchWatcher();
     loadPositions();
     m_dirty = !QFileInfo::exists(outputPath());
     rebuildItemsCache();
+    refreshWatchStatus();
+    if (m_watchFolderEnabled && !m_watchFolder.isEmpty())
+        m_watchTimer->start(1);
     if (m_state == State::Idle)
         refreshStatus();
 }
@@ -315,13 +367,17 @@ void Backend::savePlaylist() {
                                  {"timeFormat", item.timeFormat},
                                  {"dateFormat", item.dateFormat},
                                  {"refresh", item.refreshSec},
-                                 {"duration", item.duration}});
+                                 {"duration", item.duration},
+                                 {"watch", item.fromWatch}});
     }
     QSaveFile file(appDir() + "/playlist.json");
     file.setDirectWriteFallback(false);
     if (!file.open(QIODevice::WriteOnly))
         return;
-    file.write(QJsonDocument(QJsonObject{{"items", array}}).toJson(QJsonDocument::Indented));
+    file.write(QJsonDocument(QJsonObject{{"items", array},
+                                          {"watchFolder", m_watchFolder},
+                                          {"watchFolderEnabled", m_watchFolderEnabled}})
+                   .toJson(QJsonDocument::Indented));
     file.commit();
 }
 
@@ -352,11 +408,13 @@ void Backend::rebuildItemsCache() {
                                  {"dateFormat", item.dateFormat},
                                  {"refresh", item.refreshSec},
                                  {"duration", item.duration},
+                                 {"watch", item.fromWatch},
                                  {"missing", item.kind != "text" && item.kind != "clock"
                                                && !QFileInfo::exists(item.path)}});
     }
     m_itemsCache = cache;
     emit itemsChanged();
+    refreshPreview();
 }
 
 void Backend::rebuildTvsCache() {
@@ -384,6 +442,45 @@ QString Backend::kindForPath(const QString &path) {
     if (suffixIn(path, {"mp4", "mkv", "mov", "avi", "webm", "m4v", "mpg", "mpeg"}))
         return "video";
     return {};
+}
+
+QStringList Backend::supportedWatchPaths(const QStringList &paths) {
+    QStringList supported;
+    for (const QString &path : paths) {
+        const QString cleaned = cleanWatchPath(path);
+        // A dot-file is a browser's or a copy tool's scratch file, never a sign.
+        if (cleaned.isEmpty() || QFileInfo(cleaned).fileName().startsWith('.')
+            || kindForPath(cleaned).isEmpty() || supported.contains(cleaned))
+            continue;
+        supported.append(cleaned);
+    }
+    std::sort(supported.begin(), supported.end(), [](const QString &a, const QString &b) {
+        const QString nameA = QFileInfo(a).fileName().toLower();
+        const QString nameB = QFileInfo(b).fileName().toLower();
+        return nameA != nameB ? nameA < nameB : a < b;
+    });
+    return supported;
+}
+
+Backend::WatchPlan Backend::watchPlan(const QVector<WatchRef> &current, const QStringList &presentPaths) {
+    const QStringList present = supportedWatchPaths(presentPaths);
+    WatchPlan plan;
+    QStringList known;
+    for (const WatchRef &ref : current) {
+        const QString cleaned = cleanWatchPath(ref.path);
+        if (!cleaned.isEmpty() && !known.contains(cleaned))
+            known.append(cleaned);
+        if (ref.fromWatch && !cleaned.isEmpty() && !present.contains(cleaned)
+            && !plan.removePaths.contains(cleaned))
+            plan.removePaths.append(cleaned);
+    }
+    for (const QString &path : present) {
+        if (known.contains(path))
+            plan.adoptPaths.append(path);
+        else
+            plan.addPaths.append(path);
+    }
+    return plan;
 }
 
 void Backend::addMedia() {
@@ -482,6 +579,209 @@ void Backend::setItemDuration(int index, int seconds) {
     m_dirty = true;
     rebuildItemsCache();
     savePlaylist();
+}
+
+// --- watch folder -----------------------------------------------------------------
+
+void Backend::chooseWatchFolder() {
+    if (!m_picker) {
+        setState(State::Error, -9);
+        return;
+    }
+    m_picker->openFolder();
+}
+
+void Backend::setWatchFolder(const QString &path) {
+    const QString cleaned = cleanWatchPath(path);
+    bool demoted = false;
+    if (cleaned.isEmpty()) {
+        // Clearing the folder adopts its items as a plain manual playlist.
+        for (Item &item : m_items) {
+            if (item.fromWatch) {
+                item.fromWatch = false;
+                demoted = true;
+            }
+        }
+    }
+    const bool changed = cleaned != m_watchFolder;
+    m_watchFolder = cleaned;
+    m_watchFolderEnabled = !cleaned.isEmpty();
+    if (changed) {
+        m_watchSeen.clear();
+        m_watchApplied.clear();
+    }
+    m_watchState = m_watchFolderEnabled ? WatchState::Watching : WatchState::Off;
+    configureWatchWatcher();
+    if (demoted)
+        rebuildItemsCache();
+    savePlaylist();
+    refreshWatchStatus();
+    if (m_watchFolderEnabled)
+        m_watchTimer->start(1);
+}
+
+void Backend::setWatchFolderEnabled(bool enabled) {
+    const bool wanted = enabled && !m_watchFolder.isEmpty();
+    if (wanted == m_watchFolderEnabled)
+        return;
+    m_watchFolderEnabled = wanted;
+    m_watchState = wanted ? WatchState::Watching : WatchState::Off;
+    if (wanted) {
+        configureWatchWatcher();
+    } else {
+        m_watchTimer->stop();
+        m_watchSyncPending = false;
+        if (!m_watchWatcher->directories().isEmpty())
+            m_watchWatcher->removePaths(m_watchWatcher->directories());
+    }
+    savePlaylist();
+    refreshWatchStatus();
+    if (wanted)
+        m_watchTimer->start(1);
+}
+
+void Backend::refreshWatchStatus() {
+    QString text;
+    bool problem = false;
+    if (!m_watchFolder.isEmpty()) {
+        if (!m_watchFolderEnabled) {
+            text = tr("Watch folder is off: %1").arg(m_watchFolder);
+        } else if (m_watchState == WatchState::Empty) {
+            text = tr("Watch folder is empty: %1").arg(m_watchFolder);
+        } else if (m_watchState == WatchState::Unavailable) {
+            text = tr("Watch folder is unavailable: %1").arg(m_watchFolder);
+            problem = true;
+        } else {
+            text = tr("Watching %1").arg(m_watchFolder);
+        }
+    }
+    // One signal for the folder, its switch, and this line: QML binds all.
+    if (text != m_watchStatusText || problem != m_watchProblem) {
+        m_watchStatusText = text;
+        m_watchProblem = problem;
+        emit watchFolderChanged();
+    }
+}
+
+void Backend::configureWatchWatcher() {
+    if (!m_watchWatcher->directories().isEmpty())
+        m_watchWatcher->removePaths(m_watchWatcher->directories());
+    if (m_watchFolderEnabled && QFileInfo(m_watchFolder).isDir())
+        m_watchWatcher->addPath(m_watchFolder);
+}
+
+void Backend::schedulePendingWatchSync() {
+    if (!m_watchSyncPending)
+        return;
+    m_watchSyncPending = false;
+    if (m_watchFolderEnabled && !m_watchFolder.isEmpty())
+        m_watchTimer->start(1);
+}
+
+void Backend::maybeAutoRefresh(bool changed) {
+    if (!changed || !m_signage || m_startingSignage || m_rendering)
+        return;
+    // Autonomous mode: the folder changed the playlist while the signs are
+    // up, so render the new loop and replay it without anybody touching a
+    // button. A failed render keeps the old loop on the TVs.
+    m_watchRefreshAfterRender = true;
+    render();
+    if (!m_rendering)
+        m_watchRefreshAfterRender = false;
+}
+
+void Backend::syncWatchFolder() {
+    if (!m_watchFolderEnabled || m_watchFolder.isEmpty())
+        return;
+    if (m_rendering || m_startingSignage) {
+        // Mutating the playlist mid-render would move the indices its jobs
+        // point at; finishRender and the cast's end reschedule this instead.
+        m_watchSyncPending = true;
+        return;
+    }
+    const QFileInfo folderInfo(m_watchFolder);
+    if (!folderInfo.exists() || !folderInfo.isDir() || !folderInfo.isReadable()) {
+        // Reported, and nothing else happens: the playlist and whatever is
+        // on the TVs stay exactly as they are. The watcher has lost a
+        // deleted folder, so retry until it comes back.
+        m_watchState = WatchState::Unavailable;
+        m_watchSeen.clear();
+        refreshWatchStatus();
+        m_watchTimer->start(5000);
+        return;
+    }
+    if (!m_watchWatcher->directories().contains(m_watchFolder))
+        m_watchWatcher->addPath(m_watchFolder);
+    QStringList present;
+    for (const QFileInfo &info :
+         QDir(m_watchFolder).entryInfoList(QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot, QDir::Name))
+        present.append(info.absoluteFilePath());
+    QMap<QString, QString> signatures;
+    for (const QString &path : supportedWatchPaths(present)) {
+        const QFileInfo info(path);
+        signatures.insert(path, QString::number(info.size()) + '@'
+                                    + QString::number(info.lastModified().toMSecsSinceEpoch()));
+    }
+    m_watchState = signatures.isEmpty() ? WatchState::Empty : WatchState::Watching;
+    refreshWatchStatus();
+    if (signatures != m_watchSeen) {
+        // Something appeared, went, or is still being written: wait one
+        // beat and scan again, so a half-copied video is never rendered.
+        m_watchSeen = signatures;
+        m_watchTimer->start(1000);
+        return;
+    }
+
+    QVector<WatchRef> current;
+    for (const Item &item : m_items) {
+        if (item.kind != "text")
+            current.append(WatchRef{item.path, item.fromWatch});
+    }
+    const WatchPlan plan = watchPlan(current, signatures.keys());
+    bool contentChanged = false;
+    for (const Item &item : m_items) {
+        if (!item.fromWatch)
+            continue;
+        const QString cleaned = cleanWatchPath(item.path);
+        if (signatures.contains(cleaned) && m_watchApplied.value(cleaned) != signatures.value(cleaned)
+            && m_watchApplied.contains(cleaned))
+            contentChanged = true;
+    }
+    bool structural = false;
+    bool listChanged = false;
+    for (int i = m_items.size() - 1; i >= 0; --i) {
+        if (m_items.at(i).fromWatch && plan.removePaths.contains(cleanWatchPath(m_items.at(i).path))) {
+            m_items.remove(i);
+            structural = true;
+            listChanged = true;
+        }
+    }
+    for (Item &item : m_items) {
+        if (item.kind != "text" && !item.fromWatch && plan.adoptPaths.contains(cleanWatchPath(item.path))) {
+            // Adopting a file already in the playlist changes who owns it,
+            // not what is on it: save that, but no re-render for it alone.
+            item.fromWatch = true;
+            structural = true;
+        }
+    }
+    for (const QString &path : plan.addPaths) {
+        Item item;
+        item.kind = kindForPath(path);
+        item.path = path;
+        item.duration = item.kind == "image" ? 8 : 0;
+        item.fromWatch = true;
+        m_items.append(item);
+        structural = true;
+        listChanged = true;
+    }
+    m_watchApplied = signatures;
+    if (structural) {
+        rebuildItemsCache();
+        savePlaylist();
+    }
+    if (listChanged || contentChanged)
+        m_dirty = true;
+    maybeAutoRefresh(listChanged || contentChanged);
 }
 
 void Backend::loadPositions() {
@@ -1254,7 +1554,11 @@ void Backend::probeHosts() {
 // --- rendering ----------------------------------------------------------------------
 
 void Backend::render() {
-    if (m_rendering || m_signage)
+    // Deliberately no m_signage guard: the watch folder's autonomous refresh
+    // re-renders while signage is playing and replays the new loop. The
+    // clock refresh has its own entry point (startClockRefresh) and never
+    // comes through here.
+    if (m_rendering)
         return;
     if (m_items.isEmpty()) {
         setState(State::Error, -5);
@@ -1298,6 +1602,7 @@ void Backend::render() {
     }
     m_rendering = true;
     emit renderingChanged();
+    refreshPreview();
     setState(State::Rendering);
     m_jobIndex = 0;
     if (m_jobs.isEmpty())
@@ -1458,19 +1763,28 @@ void Backend::finishRender(bool ok) {
         setState(State::Rendered);
     } else {
         m_signageAfterRender = false;
+        m_watchRefreshAfterRender = false;
         setState(State::Error, -11);
     }
+    refreshPreview();
     emit renderFinished(ok);
     if (ok && m_signageAfterRender) {
         m_signageAfterRender = false;
         beginSignage();
+    } else if (ok && m_watchRefreshAfterRender) {
+        // The autonomous refresh: the new loop goes to the TVs that are
+        // already showing the old one, with no Stop in between to stare at.
+        m_watchRefreshAfterRender = false;
+        m_active.clear();
+        beginSignage();
     }
+    schedulePendingWatchSync();
 }
 
 // --- signage playback -------------------------------------------------------------------
 
 void Backend::startSignage() {
-    if (m_signage || m_rendering)
+    if (m_signage || m_startingSignage || m_rendering)
         return;
     if (m_items.isEmpty()) {
         setState(State::Error, -5);
@@ -1497,6 +1811,7 @@ void Backend::startSignage() {
 }
 
 void Backend::beginSignage() {
+    m_startingSignage = true;
     // Samsung's player refuses Seek (error 701 in every state), so a resume
     // is served, not sought: the loop file is rotated to start at the saved
     // position and played from its top, which is that position.
@@ -1527,8 +1842,12 @@ void Backend::beginSignage() {
 
 void Backend::startServing(const QString &filePath, double offsetSec) {
     if (!m_server->start(filePath, lanIpv4())) {
+        m_startingSignage = false;
+        m_signage = false;
+        emit signageChanged();
         setState(State::Error, 0);
         emit signageFinished(false);
+        schedulePendingWatchSync();
         return;
     }
     m_signageOffset = offsetSec;
@@ -1552,6 +1871,7 @@ void Backend::startServing(const QString &filePath, double offsetSec) {
 
 void Backend::startNextTv() {
     if (m_startQueue.isEmpty()) {
+        m_startingSignage = false;
         if (m_startedCount > 0) {
             m_signage = true;
             emit signageChanged();
@@ -1559,12 +1879,15 @@ void Backend::startNextTv() {
             updatePollTimer();
             emit signageFinished(true);
         } else {
+            m_signage = false;
+            emit signageChanged();
             m_server->stop();
             m_serverUrl.clear();
             emit serverChanged();
             setState(State::Error, m_lastCastError);
             emit signageFinished(false);
         }
+        schedulePendingWatchSync();
         return;
     }
     const int index = m_startQueue.takeFirst();
@@ -1618,7 +1941,7 @@ void Backend::setAndPlay(const QString &controlUrl, const std::function<void(boo
 
 void Backend::pollSignage() {
     checkClockRefresh();
-    if (!m_signage || m_polling)
+    if (!m_signage || m_startingSignage || m_polling)
         return;
     m_polling = true;
     auto pending = std::make_shared<int>(0);
@@ -1698,6 +2021,8 @@ void Backend::pollSignage() {
 
 void Backend::stopSignage() {
     m_signageAfterRender = false;
+    m_watchRefreshAfterRender = false;
+    m_startingSignage = false;
     const QVector<ActiveTv> active = m_active;
     // A deliberate stop restarts from the top next time; only a failure
     // (this process dying, the TV dropping) keeps the saved position.

@@ -6,9 +6,9 @@ import QtQuick.Layouts
 ApplicationWindow {
     id: win
     width: 760
-    height: 640
+    height: 760
     minimumWidth: 620
-    minimumHeight: 520
+    minimumHeight: 600
     visible: true
     title: "Loop"
     color: theme.background
@@ -19,6 +19,9 @@ ApplicationWindow {
     Material.foreground: theme.foreground
 
     readonly property bool rightToLeft: Qt.application.layoutDirection === Qt.RightToLeft
+    // The preview and its empty state share one slot in the layout, so the
+    // window does not jump when a render lands.
+    readonly property int previewHeight: Math.min(200, Math.max(120, Math.round(height / 4)))
     property int selectedIndex: -1
     // Single-key shortcuts give way while the slide dialog is open, or typing
     // in its fields would fire them.
@@ -91,13 +94,48 @@ ApplicationWindow {
                 Item { Layout.fillWidth: true }
             }
 
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 12
+
+                Label {
+                    // Sized to the text, not fixed: "Overvågningsmappe" in
+                    // Danish is wider than the Resolution column.
+                    Layout.preferredWidth: implicitWidth
+                    text: qsTr("Watch folder")
+                    font.bold: true
+                }
+                Button {
+                    objectName: "watchFolderButton"
+                    text: qsTr("Choose folder")
+                    Material.roundedScale: theme.radius
+                    focusPolicy: Qt.NoFocus
+                    onClicked: backend.chooseWatchFolder()
+                }
+                CheckBox {
+                    objectName: "watchFolderCheck"
+                    checked: backend.watchFolderEnabled
+                    enabled: backend.watchFolder !== ""
+                    focusPolicy: Qt.NoFocus
+                    onToggled: backend.setWatchFolderEnabled(checked)
+                }
+                Label {
+                    Layout.fillWidth: true
+                    visible: backend.watchStatusText !== ""
+                    text: backend.watchStatusText
+                    color: backend.watchFolderProblem ? (theme.colors.red || theme.foreground)
+                                                      : (theme.colors.muted || theme.foreground)
+                    elide: Text.ElideRight
+                }
+            }
+
             ListView {
                 id: playlistView
                 objectName: "playlistView"
                 visible: backend.items.length > 0
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                Layout.minimumHeight: 120
+                Layout.minimumHeight: 96
                 clip: true
                 model: backend.items
                 spacing: 2
@@ -213,6 +251,38 @@ ApplicationWindow {
                     visible: backend.rendering
                     value: backend.renderProgress
                 }
+            }
+
+            Rectangle {
+                objectName: "previewEmpty"
+                visible: !backend.previewAvailable
+                Layout.fillWidth: true
+                Layout.preferredHeight: win.previewHeight
+                Layout.minimumHeight: 0
+                radius: theme.radius
+                color: "transparent"
+                border.color: theme.colors.selection
+
+                Label {
+                    anchors.fill: parent
+                    anchors.margins: 16
+                    horizontalAlignment: Text.AlignHCenter
+                    verticalAlignment: Text.AlignVCenter
+                    wrapMode: Text.Wrap
+                    text: backend.rendering ? qsTr("Rendering the loop…")
+                                            : qsTr("No preview yet. Add media, press Render loop, and the preview will appear here.")
+                    color: theme.colors.muted || theme.foreground
+                }
+            }
+
+            Loader {
+                objectName: "previewLoader"
+                visible: backend.previewAvailable
+                active: backend.previewAvailable
+                source: backend.previewAvailable ? "Preview.qml" : ""
+                Layout.fillWidth: true
+                Layout.preferredHeight: win.previewHeight
+                Layout.minimumHeight: 0
             }
 
             RowLayout {

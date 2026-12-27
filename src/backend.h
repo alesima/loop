@@ -33,6 +33,8 @@ class Backend : public QObject {
     Q_PROPERTY(double renderProgress READ renderProgress NOTIFY renderProgressChanged)
     Q_PROPERTY(bool signageActive READ signageActive NOTIFY signageChanged)
     Q_PROPERTY(QString serverUrl READ serverUrl NOTIFY serverChanged)
+    Q_PROPERTY(bool previewAvailable READ previewAvailable NOTIFY previewChanged)
+    Q_PROPERTY(QUrl previewUrl READ previewUrl NOTIFY previewChanged)
     Q_PROPERTY(int resolutionHeight READ resolutionHeight WRITE setResolutionHeight NOTIFY resolutionChanged)
     Q_PROPERTY(QString statusText READ statusText NOTIFY statusChanged)
     Q_PROPERTY(QString watchFolder READ watchFolder NOTIFY watchFolderChanged)
@@ -58,6 +60,8 @@ public:
     double renderProgress() const { return m_renderProgress; }
     bool signageActive() const { return m_signage; }
     QString serverUrl() const { return m_serverUrl; }
+    bool previewAvailable() const { return m_previewAvailable; }
+    QUrl previewUrl() const;
     int resolutionHeight() const { return m_resolutionHeight; }
     Q_INVOKABLE void setResolutionHeight(int height);
     QString statusText() const { return m_statusText; }
@@ -140,6 +144,7 @@ signals:
     void renderProgressChanged();
     void signageChanged();
     void serverChanged();
+    void previewChanged();
     void resolutionChanged();
     void statusChanged();
     void watchFolderChanged();
@@ -180,6 +185,7 @@ private:
 
     void setState(State state, int errorCode = 0, const QString &errorArg = {});
     void refreshStatus();
+    void refreshPreview();
     void rebuildItemsCache();
     void rebuildTvsCache();
     void savePlaylist();
@@ -253,6 +259,7 @@ private:
     QVector<Tv> m_scanResults;
     bool m_segmentsBuilt = false;
 
+    bool m_previewAvailable = false;
     bool m_rendering = false;
     double m_renderProgress = 0;
     QVector<Job> m_jobs;

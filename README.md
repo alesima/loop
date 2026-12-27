@@ -65,7 +65,11 @@ the TV's call — the render normalizes everything it can (see below).
 ## Usage
 
 1. **Add media** and/or **Add text slide** (`Ctrl+O` / `Ctrl+T`).
-2. Optionally pick 720p or 1080p, then **Render loop**.
+2. Optionally pick 720p or 1080p, then **Render loop**. The rendered loop
+   plays as a preview in the window (play/pause and scrub, muted) so text,
+   color, and order can be checked before anything reaches a TV; the
+   preview follows the playlist, so editing after a render clears it until
+   the next render.
 3. Check the TVs to show on, press **Start signage** (or `Space`).
    **Stop signage** ends playback everywhere.
 
@@ -120,7 +124,7 @@ For scripts and agents; every command takes `--json` and exits 0 or 1.
 ## Development
 
 On Arch/Omarchy everything needed is already present (`cmake`, a C++
-compiler, Qt 6 base/declarative/svg/wayland modules, `ffmpeg`):
+compiler, Qt 6 base/declarative/svg/wayland/multimedia modules, `ffmpeg`):
 
 ```bash
 ./bin/build                             # cmake into build/
@@ -131,7 +135,9 @@ cmake --install build --prefix ~/.local # install for this user (launcher)
 The logic lives in `src/backend.{h,cpp}` (playlist, ffmpeg render pipeline,
 TV discovery, DLNA playback, and the replay watchdog), `src/loopserver.*`
 (the range-serving HTTP server), and `src/portalfilepicker.*` (the portal
-file chooser, adapted from Omacut); `src/Main.qml` is layout and keys only.
+file chooser, adapted from Omacut); `src/Main.qml` and `src/Preview.qml`
+(the in-window loop player, mounted by a Loader only while a rendered loop
+is current) are layout and keys only.
 Tests drive the real window and the DLNA flow against a fake TV, serve real
 byte ranges from the loop server, and check the i18n catalogs (`en.json` is
 the source list; `da` and `pt` ship complete).

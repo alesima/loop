@@ -6,6 +6,7 @@
 #include <QJsonObject>
 #include <QLocalServer>
 #include <QLocalSocket>
+#include <QProcess>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickItem>
@@ -29,6 +30,22 @@ namespace {
 bool write(const QString &path, const QByteArray &contents) {
     QFile file(path);
     return file.open(QIODevice::WriteOnly) && file.write(contents) == contents.size();
+}
+
+// A real, tiny rendered loop at path, so a window opened on a playlist
+// whose loop.mp4 is current drives the preview player with media it can
+// actually decode, the way a render() would leave it.
+bool renderTinyLoop(const QString &path) {
+    const QString ffmpeg = QStandardPaths::findExecutable("ffmpeg");
+    if (ffmpeg.isEmpty())
+        return false;
+    QProcess render;
+    render.setProgram(ffmpeg);
+    render.setArguments({"-y", "-f", "lavfi", "-i", "color=c=0x2050a0:s=320x180:r=10:d=3", "-f", "lavfi",
+                         "-i", "anullsrc=channel_layout=stereo:sample_rate=48000", "-shortest", "-c:v",
+                         "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", path});
+    render.start();
+    return render.waitForFinished(30000) && render.exitCode() == 0;
 }
 
 int lines(const QString &path) {
@@ -767,7 +784,7 @@ private slots:
         Backend backend(&picker, dir.path());
         backend.loadPlaylist();
         backend.addTextSlide("Sale", "Half price today", 6);
-        QVERIFY(write(dir.filePath("loop.mp4"), "rendered-loop-bytes"));
+        QVERIFY(renderTinyLoop(dir.filePath("loop.mp4")));
         backend.loadPlaylist();
         FakeTv tv;
         QVERIFY(tv.start());
@@ -853,6 +870,89 @@ private slots:
         // A Material popup animates out: `opened` drops at once, `visible` after.
         QTest::keyClick(window, Qt::Key_Escape);
         QTRY_VERIFY(!help->property("visible").toBool());
+
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        QCoreApplication::removeTranslator(&translator);
+    }
+
+    void previewSwapsBetweenEmptyStateAndPlayer() {
+        // MediaPlayer.PlaybackState, as an int: stopped, playing, paused.
+        const int playingState = 1, pausedState = 2;
+        QTemporaryDir dir;
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+        Backend backend(nullptr, dir.path());
+        backend.loadPlaylist();
+        backend.addTextSlide("Sale", "Half price today", 6);
+        QVERIFY(!backend.previewAvailable());
+        QVERIFY(backend.previewUrl().isEmpty());
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        // No rendered loop yet: the empty state, and the player is not even
+        // created — the Loader only mounts Preview.qml for a current loop.
+        auto *empty = item(window->contentItem(), "previewEmpty");
+        auto *loader = item(window->contentItem(), "previewLoader");
+        QVERIFY(empty && loader);
+        QTRY_VERIFY(empty->property("visible").toBool());
+        QVERIFY(!loader->property("active").toBool());
+        QVERIFY(loader->property("item").isNull());
+        QVERIFY(item(window->contentItem(), "previewPlayButton") == nullptr);
+
+        // A real rendered loop, left where render() leaves loop.mp4.
+        QVERIFY(renderTinyLoop(dir.filePath("loop.mp4")));
+        backend.loadPlaylist();
+        QVERIFY(backend.previewAvailable());
+        QVERIFY(backend.previewUrl() == QUrl::fromLocalFile(dir.filePath("loop.mp4")));
+
+        QTRY_VERIFY_WITH_TIMEOUT(!empty->property("visible").toBool(), 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(loader->property("active").toBool() && !loader->property("item").isNull(), 8000);
+        auto *playButton = item(window->contentItem(), "previewPlayButton");
+        QVERIFY(playButton);
+        auto *player = window->findChild<QObject *>("previewPlayer");
+        QVERIFY(player);
+        QTRY_COMPARE_WITH_TIMEOUT(player->property("playbackState").toInt(), playingState, 8000);
+        QTRY_VERIFY(player->property("duration").toLongLong() > 2000);
+        QTRY_COMPARE(playButton->property("text").toString(), QString("Pause"));
+
+        // Pause stops it where it is; the button offers Play again.
+        QVERIFY(QMetaObject::invokeMethod(playButton, "clicked"));
+        QTRY_COMPARE_WITH_TIMEOUT(player->property("playbackState").toInt(), pausedState, 8000);
+        QTRY_COMPARE(playButton->property("text").toString(), QString("Play"));
+
+        // Scrubbing the slider seeks the player.
+        auto *scrub = item(window->contentItem(), "previewScrub");
+        QVERIFY(scrub);
+        QTRY_VERIFY(scrub->property("to").toDouble() > 2000);
+        scrub->setProperty("value", 2000.0);
+        QVERIFY(QMetaObject::invokeMethod(scrub, "moved"));
+        QTRY_VERIFY(player->property("position").toLongLong() >= 1500);
+
+        // Play resumes from there.
+        QVERIFY(QMetaObject::invokeMethod(playButton, "clicked"));
+        QTRY_COMPARE_WITH_TIMEOUT(player->property("playbackState").toInt(), playingState, 8000);
+
+        // Editing the playlist makes the rendered loop stale: the preview
+        // goes back to the empty state and the player is unloaded.
+        backend.addTextSlide("New", "Changed after rendering", 4);
+        QTRY_VERIFY(!backend.previewAvailable());
+        QTRY_VERIFY(empty->property("visible").toBool());
+        QTRY_VERIFY(loader->property("item").isNull());
+        QTRY_VERIFY_WITH_TIMEOUT(item(window->contentItem(), "previewPlayButton") == nullptr, 8000);
 
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);

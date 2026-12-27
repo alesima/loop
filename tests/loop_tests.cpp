@@ -701,6 +701,126 @@ private slots:
         QTRY_VERIFY(stopped);
     }
 
+    void clockFormatterFormatsTimeDateAndWeekday() {
+        const QDateTime when(QDate(2026, 12, 27), QTime(14, 5, 9));
+        const QLocale en("en_US");
+        const QLocale pt("pt-BR");
+        QCOMPARE(Backend::formatClockLine("HH:mm", when, en), QString("14:05"));
+        QCOMPARE(Backend::formatClockLine("", when, en), QString());
+        QCOMPARE(Backend::formatClockLine("HH:mm 'hours'", when, en), QString("14:05 hours"));
+        QCOMPARE(Backend::clockSlideLines("HH:mm", "dddd, d MMMM yyyy", when, en),
+                 QStringList({"14:05", "Sunday, 27 December 2026"}));
+        QCOMPARE(Backend::clockSlideLines("HH:mm", "dddd, d MMMM yyyy", when, pt),
+                 QStringList({"14:05", "domingo, 27 dezembro 2026"}));
+        // No formats at all falls back to a plain time; a date-only clock
+        // puts the date on the big line.
+        QCOMPARE(Backend::clockSlideLines("", "", when, en), QStringList({"14:05", ""}));
+        QCOMPARE(Backend::clockSlideLines("", "dddd, d MMMM yyyy", when, en),
+                 QStringList({"Sunday, 27 December 2026", ""}));
+        QCOMPARE(Backend::expandClockPlaceholders("Open at {time}, {weekday} ({other})", when, en),
+                 QString("Open at 14:05, Sunday ({other})"));
+        QVERIFY(Backend::containsClockPlaceholder("It is {date}"));
+        QVERIFY(!Backend::containsClockPlaceholder("It is today"));
+        QCOMPARE(Backend::secondsUntilClockChange("HH:mm", "", when), 51);
+        QCOMPARE(Backend::secondsUntilClockChange("HH:mm:ss", "", when), 1);
+        QCOMPARE(Backend::secondsUntilClockChange("", "d MMMM yyyy", when), 35691);
+        QCOMPARE(Backend::secondsUntilClockChange("'HH:mm'", "", when), -1);
+        QCOMPARE(Backend::secondsUntilClockChange("", "", when), -1);
+    }
+
+    void clockRefreshDecisionNeedsAChangeAndTheInterval() {
+        const QDateTime renderedAt(QDate(2026, 12, 27), QTime(14, 5, 0));
+        QVERIFY(!Backend::clockRefreshDue({"14:05"}, {"14:05"}, renderedAt, renderedAt.addSecs(120), 0));
+        QVERIFY(Backend::clockRefreshDue({"14:05"}, {"14:06"}, renderedAt, renderedAt.addSecs(30), 0));
+        QVERIFY(!Backend::clockRefreshDue({"14:05"}, {"14:06"}, renderedAt, renderedAt.addSecs(30), 60));
+        QVERIFY(Backend::clockRefreshDue({"14:05"}, {"14:06"}, renderedAt, renderedAt.addSecs(60), 60));
+        // Nothing rendered yet in this session is always due.
+        QVERIFY(Backend::clockRefreshDue({}, {"14:06"}, {}, renderedAt, 3600));
+    }
+
+    void clockSlidePersistsFormatsAndRefresh() {
+        QTemporaryDir dir;
+        Backend backend(nullptr, dir.path());
+        backend.loadPlaylist();
+        backend.addClockSlide("HH:mm", "dddd, d MMMM yyyy", 6, 60);
+        backend.addTextSlide("Open", "Today is {weekday}", 8);
+        QCOMPARE(backend.items().size(), 2);
+        const QVariantMap clock = backend.items().first().toMap();
+        QCOMPARE(clock.value("kind").toString(), QString("clock"));
+        QCOMPARE(clock.value("timeFormat").toString(), QString("HH:mm"));
+        QCOMPARE(clock.value("dateFormat").toString(), QString("dddd, d MMMM yyyy"));
+        QCOMPARE(clock.value("refresh").toInt(), 60);
+        QCOMPARE(clock.value("duration").toInt(), 6);
+        QVERIFY(!clock.value("missing").toBool());
+        QVERIFY(!clock.value("title").toString().isEmpty());
+
+        Backend reloaded(nullptr, dir.path());
+        reloaded.loadPlaylist();
+        QCOMPARE(reloaded.items().size(), 2);
+        QCOMPARE(reloaded.items().first().toMap().value("refresh").toInt(), 60);
+        QCOMPARE(reloaded.items().at(1).toMap().value("text").toString(), QString("Today is {weekday}"));
+    }
+
+    void clockRefreshStagedThenPromotedAtReplay() {
+        QTemporaryDir dir;
+        Backend backend(nullptr, dir.path());
+        backend.loadPlaylist();
+        // A seconds clock changes every second, so it is due again as soon
+        // as it is rendered — the refresh pipeline's worst case.
+        backend.addClockSlide("HH:mm:ss", "", 2, 0);
+        backend.render();
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.rendering() && QFileInfo::exists(dir.filePath("loop.mp4")), 60000);
+
+        FakeTv tv;
+        QVERIFY(tv.start());
+        backend.setTvDescriptionUrl(tv.descriptionUrl());
+        backend.startSignage();
+        QTRY_VERIFY_WITH_TIMEOUT(tv.actions.contains("Play"), 60000);
+        QTRY_VERIFY_WITH_TIMEOUT(backend.signageActive(), 60000);
+        const int playsAfterStart = tv.actions.count("Play");
+        // Whatever is serving now is the baseline: startSignage may have
+        // re-rendered first because the seconds clock had already ticked.
+        QFile beforeFile(dir.filePath("loop.mp4"));
+        QVERIFY(beforeFile.open(QIODevice::ReadOnly));
+        const QByteArray before = beforeFile.readAll();
+        QVERIFY(before.size() > 1000);
+
+        // The refresh renders beside the playing loop: the TV is not
+        // interrupted and the served file is still the old one.
+        backend.checkClockRefresh();
+        QTRY_VERIFY_WITH_TIMEOUT(backend.pendingClockRefresh(), 60000);
+        QCOMPARE(tv.actions.count("Play"), playsAfterStart);
+        QVERIFY(backend.signageActive());
+        QFile currentFile(dir.filePath("loop.mp4"));
+        QVERIFY(currentFile.open(QIODevice::ReadOnly));
+        QCOMPARE(currentFile.readAll(), before);
+
+        // At the natural replay the staged loop takes over, under a new
+        // versioned URL, and the server serves the new file.
+        tv.transportState = "STOPPED";
+        backend.pollNow();
+        QTRY_VERIFY_WITH_TIMEOUT(tv.actions.count("Play") > playsAfterStart, 8000);
+        QVERIFY(!backend.pendingClockRefresh());
+        QVERIFY(backend.serverUrl().contains(QStringLiteral("?v=")));
+        QFile afterFile(dir.filePath("loop.mp4"));
+        QVERIFY(afterFile.open(QIODevice::ReadOnly));
+        const QByteArray after = afterFile.readAll();
+        QVERIFY(after != before);
+
+        const QUrl url(backend.serverUrl());
+        QTcpSocket socket;
+        socket.connectToHost(url.host(), quint16(url.port()));
+        QVERIFY(socket.waitForConnected(3000));
+        QEventLoop loop;
+        QTimer::singleShot(8000, &loop, &QEventLoop::quit);
+        QObject::connect(&socket, &QTcpSocket::disconnected, &loop, &QEventLoop::quit);
+        socket.write("GET " + url.path().toUtf8() + "?" + url.query().toUtf8() + " HTTP/1.1\r\nHost: x\r\n\r\n");
+        loop.exec();
+        QVERIFY(socket.readAll().endsWith(after));
+
+        backend.stopSignage();
+    }
+
     void themeFallsBack() {
         QTemporaryDir dir;
         Theme theme(dir.path());
@@ -986,6 +1106,27 @@ private slots:
         QVERIFY(stopButton);
         QVERIFY(QMetaObject::invokeMethod(stopButton, "clicked"));
         QTRY_VERIFY_WITH_TIMEOUT(!backend.signageActive(), 8000);
+
+        // Ctrl+Shift+T opens the clock dialog; accepting it adds a clock item
+        // carrying the formats as typed. As with '?', the synthetic key
+        // event is swallowed by a focus item, so activate the shortcut.
+        for (QObject *candidate : window->findChildren<QObject *>()) {
+            if (qstrcmp(candidate->metaObject()->className(), "QQuickShortcut") == 0
+                && candidate->property("sequence").toString() == "Ctrl+Shift+T")
+                QMetaObject::invokeMethod(candidate, "activated");
+        }
+        auto *clockDialog = window->findChild<QObject *>("clockDialog");
+        QVERIFY(clockDialog);
+        QTRY_VERIFY(clockDialog->property("opened").toBool());
+        auto *timeField = qobject_cast<QQuickItem *>(window->findChild<QObject *>("clockTimeField"));
+        auto *dateField = qobject_cast<QQuickItem *>(window->findChild<QObject *>("clockDateField"));
+        QVERIFY(timeField && dateField);
+        timeField->setProperty("text", "HH:mm:ss");
+        dateField->setProperty("text", "dddd");
+        QMetaObject::invokeMethod(clockDialog, "accept");
+        QTRY_COMPARE(backend.items().size(), 3);
+        QCOMPARE(backend.items().last().toMap().value("kind").toString(), QString("clock"));
+        QCOMPARE(backend.items().last().toMap().value("timeFormat").toString(), QString("HH:mm:ss"));
 
         auto *help = window->findChild<QObject *>("help");
         // The '?' key event is swallowed by a focus item in this window, so

@@ -12,14 +12,18 @@ stream; Loop renders a playlist into a stream worth leaving on all day.
 
 ## How it works
 
-1. **Playlist.** Add images and videos (multi-select file picker) and text
-   slides (title, message, seconds per slide). Reorder with Up/Down, remove
-   with the button or `Delete`. The playlist is saved as you edit it.
+1. **Playlist.** Add images and videos (multi-select file picker), text
+   slides (title, message, seconds per slide), and clock slides (Qt time and
+   date formats, seconds per slide). Reorder with Up/Down, remove with the
+   button or `Delete`. The playlist is saved as you edit it. Text slides may
+   also use the `{time}`, `{date}`, and `{weekday}` placeholders.
 2. **Render.** Press **Render loop** and ffmpeg turns every item into a
    segment at one resolution (720p or 1080p), one frame rate, one codec —
    H.264 Main profile with a silent AAC track where an item has no sound —
    then joins them with faststart into a single `loop.mp4`. Text slides are
-   drawn with the system's first Sans font. Between items, the playlist's
+   drawn with the system's first Sans font; clock slides and placeholders
+   are formatted from the moment the render starts, in the Omarchy
+   language. Between items, the playlist's
    **Transition** setting (off, 0.5s, 1s, or 2s; 1s by default) fades video
    and audio together, so the loop runs one fade shorter per boundary than
    the sum of its items — with the transition off, the old hard-cut
@@ -37,7 +41,12 @@ stream; Loop renders a playlist into a stream worth leaving on all day.
    and you start again, playback resumes from that position — Samsung's
    player refuses `Seek`, so Loop re-renders the loop rotated to start
    there and plays that. A deliberate **Stop signage** forgets the position
-   and the next start begins at the top.
+   and the next start begins at the top. While signage plays, Loop also
+   watches the clock slides: when the time or date they would show changes
+   (respecting each slide's refresh interval — 0 means whenever the text
+   changes), it re-renders just those slides into a staged file beside the
+   playing loop and serves that file at the next natural replay, so the
+   clock catches up without interrupting playback mid-loop.
 4. **Watch folder (optional).** Pick a folder with **Choose folder** and
    Loop watches it: a photo or video dropped in joins the end of the
    playlist, one deleted from the folder leaves it, and a file replaced in
@@ -72,7 +81,8 @@ the TV's call — the render normalizes everything it can (see below).
 
 ## Usage
 
-1. **Add media** and/or **Add text slide** (`Ctrl+O` / `Ctrl+T`).
+1. **Add media** and/or **Add text slide** and/or **Add clock slide**
+   (`Ctrl+O` / `Ctrl+T` / `Ctrl+Shift+T`).
 2. Optionally pick 720p or 1080p, a fade under **Transition**, and whether
    photos drift (**Ken Burns**, per photo in the list too), then
    **Render loop**. The rendered loop plays as a preview in the window
@@ -104,6 +114,7 @@ For scripts and agents; every command takes `--json` and exits 0 or 1.
 | `Space` | Start or stop signage |
 | `Ctrl+O` | Add media |
 | `Ctrl+T` | Add a text slide |
+| `Ctrl+Shift+T` | Add a clock slide |
 | `Delete` | Remove the selected item |
 | `Ctrl+R` | Scan for TVs |
 | `?` | Show or hide the shortcuts |
@@ -122,6 +133,11 @@ For scripts and agents; every command takes `--json` and exits 0 or 1.
   deleted. Remove it from the list (it is marked *Missing*) or put it back.
 - **"No font was found to draw text slides."** Install a Sans font with a
   Bold face (e.g. `noto-fonts` or `ttf-dejavu`).
+- **A clock slide shows an old time.** A clock updates when the loop next
+  restarts on the TV: Loop stages the refreshed loop in the background and
+  serves it at the replay, so a very long loop keeps showing the time it was
+  rendered at until its next turn, and a per-slide refresh interval delays
+  the update by design.
 - **"Watch folder is empty/unavailable: …"** The folder chosen under
   **Watch folder** holds no supported photo or video, or cannot be read.
   The current loop keeps playing; drop a file in, or fix the folder's
@@ -148,7 +164,8 @@ file chooser, adapted from Omacut); `src/Main.qml` and `src/Preview.qml`
 (the in-window loop player, mounted by a Loader only while a rendered loop
 is current) are layout and keys only.
 Tests drive the real window and the DLNA flow against a fake TV, serve real
-byte ranges from the loop server, and check the i18n catalogs (`en.json` is
+byte ranges from the loop server, render a real clock slide and promote its
+staged refresh at the replay, and check the i18n catalogs (`en.json` is
 the source list; `da` and `pt` ship complete).
 
 ## License

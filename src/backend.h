@@ -55,6 +55,8 @@ public:
 
     void setTvDescriptionUrl(const QString &url);
     QString renderedPath() const { return outputPath(); }
+    double resumePosition() const { return m_savedSec; }
+    Q_INVOKABLE void pollNow() { pollSignage(); }
     void rendererState(const QUrl &descriptionUrl, const std::function<void(const QString &)> &done);
     void stopRenderer(const QUrl &descriptionUrl, const std::function<void(bool)> &done);
     void fetchDescription(const QUrl &url,
@@ -82,6 +84,7 @@ public:
                                        const QString &boldFont, const QString &regularFont, int duration, int w,
                                        int h);
     static QString concatListText(const QStringList &segments);
+    static QStringList rotationArgs(const QString &loopPath, const QString &outPath, double offsetSec);
     static QString fontFile(bool bold);
     static QString mimeForUrl(const QUrl &url);
     static QString protocolInfoFor(const QUrl &url, const QString &mimeOverride = {},
@@ -92,6 +95,8 @@ public:
     static QString setUriInner(const QUrl &url, const QString &metadata);
     static bool parseDescription(const QByteArray &xml, QString *name, QString *model, QString *control);
     static QString transportStateFromXml(const QByteArray &xml);
+    static double relTimeToSeconds(const QString &relTime);
+    static QString secondsToRelTime(double seconds);
     static int upnpErrorCode(const QByteArray &xml);
     static QString lanIpv4();
 
@@ -156,6 +161,10 @@ private:
     void buildSegments();
     void handleJobFinished(int exitCode, QProcess::ExitStatus exitStatus);
     void setAndPlay(const QString &controlUrl, const std::function<void(bool, int)> &done);
+    void loadPositions();
+    void savePositions();
+    double savedResumeSec();
+    void startServing(const QString &filePath, double offsetSec);
     void startRender();
     void runNextJob();
     void finishRender(bool ok);
@@ -199,6 +208,15 @@ private:
     bool m_signageAfterRender = false;
 
     bool m_signage = false;
+    // One saved position for the signage loop (all TVs show the same loop),
+    // as an offset into the rendered loop.mp4, plus that file's fingerprint
+    // so a re-render invalidates it.
+    double m_savedSec = 0;
+    double m_savedDuration = 0;
+    qint64 m_savedSize = 0;
+    qint64 m_savedMtime = 0;
+    bool m_hasSaved = false;
+    double m_signageOffset = 0;
     QString m_serverUrl;
     QString m_signageInner;
     QVector<int> m_startQueue;

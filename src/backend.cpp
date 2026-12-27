@@ -2,6 +2,7 @@
 
 #include <QDateTime>
 #include <algorithm>
+#include <cmath>
 #include <memory>
 #include <QDir>
 #include <QDirIterator>
@@ -283,6 +284,7 @@ void Backend::loadPlaylist() {
                 m_items.append(item);
         }
     }
+    loadPositions();
     m_dirty = !QFileInfo::exists(outputPath());
     rebuildItemsCache();
     if (m_state == State::Idle)
@@ -436,6 +438,54 @@ void Backend::setItemDuration(int index, int seconds) {
     savePlaylist();
 }
 
+void Backend::loadPositions() {
+    m_hasSaved = false;
+    m_savedSec = 0;
+    m_savedDuration = 0;
+    m_savedSize = 0;
+    m_savedMtime = 0;
+    QFile file(appDir() + "/positions.json");
+    if (!file.open(QIODevice::ReadOnly))
+        return;
+    const QJsonObject root = QJsonDocument::fromJson(file.readAll()).object();
+    if (root.isEmpty())
+        return;
+    m_savedSec = root.value("sec").toDouble();
+    m_savedDuration = root.value("duration").toDouble();
+    m_savedSize = root.value("size").toVariant().toLongLong();
+    m_savedMtime = root.value("mtime").toVariant().toLongLong();
+    m_hasSaved = m_savedSec > 0;
+}
+
+void Backend::savePositions() {
+    QDir().mkpath(appDir());
+    const QJsonObject root{{"sec", qRound(m_savedSec * 1000) / 1000.0},
+                           {"duration", qRound(m_savedDuration * 1000) / 1000.0},
+                           {"size", m_savedSize},
+                           {"mtime", m_savedMtime}};
+    QSaveFile file(appDir() + "/positions.json");
+    file.setDirectWriteFallback(false);
+    if (!file.open(QIODevice::WriteOnly))
+        return;
+    file.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
+    file.commit();
+}
+
+double Backend::savedResumeSec() {
+    if (!m_hasSaved)
+        return 0;
+    // A re-rendered loop is a different video at the same URL; a position
+    // saved against the old file would resume into the wrong content.
+    const QFileInfo output(outputPath());
+    if (m_savedSize != output.size() || m_savedMtime != output.lastModified().toSecsSinceEpoch()) {
+        m_hasSaved = false;
+        m_savedSec = 0;
+        savePositions();
+        return 0;
+    }
+    return m_savedSec > 3 ? m_savedSec : 0;
+}
+
 void Backend::setTvChosen(int index, bool chosen) {
     if (index < 0 || index >= m_tvs.size())
         return;
@@ -551,6 +601,21 @@ bool Backend::parseDescription(const QByteArray &xml, QString *name, QString *mo
 
 QString Backend::transportStateFromXml(const QByteArray &xml) {
     return tagText(xml, "CurrentTransportState");
+}
+
+double Backend::relTimeToSeconds(const QString &relTime) {
+    const QStringList parts = relTime.trimmed().split(':');
+    if (parts.size() == 3)
+        return parts.value(0).toDouble() * 3600 + parts.value(1).toDouble() * 60 + parts.value(2).toDouble();
+    if (parts.size() == 2)
+        return parts.value(0).toDouble() * 60 + parts.value(1).toDouble();
+    return 0;
+}
+
+QString Backend::secondsToRelTime(double seconds) {
+    const long long total = qRound64(qMax(0.0, seconds));
+    return QString("%1:%2:%3").arg(total / 3600).arg((total % 3600) / 60, 2, 10, QChar('0'))
+        .arg(total % 60, 2, 10, QChar('0'));
 }
 
 int Backend::upnpErrorCode(const QByteArray &xml) {
@@ -670,6 +735,18 @@ QStringList Backend::textSegmentArgs(const QString &out, const QString &titleFil
             "-t", QString::number(duration), "-filter_complex", filter, "-map", "[v]", "-map", "[a]",
             "-c:v", "libx264", "-profile:v", "main", "-level", "4.1", "-preset", "veryfast", "-crf", "20",
             "-c:a", "aac", "-b:a", "128k", out};
+}
+
+QStringList Backend::rotationArgs(const QString &loopPath, const QString &outPath, double offsetSec) {
+    // The rotated loop starts where the last session stopped: everything
+    // from the offset to the end, then the head of the loop again. TVs that
+    // refuse Seek still play it from the top, exactly where they should be.
+    const QString offset = QString::number(offsetSec, 'f', 3);
+    return {"-y", "-ss", offset, "-i", loopPath, "-ss", "0", "-t", offset, "-i", loopPath,
+            "-filter_complex", "[0:v][0:a][1:v][1:a]concat=n=2:v=1:a=1[v][a]",
+            "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-profile:v", "main",
+            "-level", "4.1", "-preset", "veryfast", "-crf", "20",
+            "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", outPath};
 }
 
 QString Backend::concatListText(const QStringList &segments) {
@@ -1059,11 +1136,41 @@ void Backend::startSignage() {
 }
 
 void Backend::beginSignage() {
-    if (!m_server->start(outputPath(), lanIpv4())) {
+    // Samsung's player refuses Seek (error 701 in every state), so a resume
+    // is served, not sought: the loop file is rotated to start at the saved
+    // position and played from its top, which is that position.
+    const double resume = savedResumeSec();
+    if (resume <= 3) {
+        startServing(outputPath(), 0);
+        return;
+    }
+    QDir().mkpath(cacheDir());
+    const QString rotated = cacheDir() + "/rotated.mp4";
+    auto *process = new QProcess(this);
+    connect(process, &QProcess::finished, this, [this, process, rotated, resume](int code, QProcess::ExitStatus status) {
+        process->deleteLater();
+        if (code == 0 && status == QProcess::NormalExit && QFileInfo::exists(rotated))
+            startServing(rotated, resume);
+        else
+            startServing(outputPath(), 0);
+    });
+    process->setProgram(QStandardPaths::findExecutable("ffmpeg"));
+    process->setArguments(rotationArgs(outputPath(), rotated, resume));
+    process->start();
+    if (!process->waitForStarted(5000)) {
+        process->disconnect();
+        delete process;
+        startServing(outputPath(), 0);
+    }
+}
+
+void Backend::startServing(const QString &filePath, double offsetSec) {
+    if (!m_server->start(filePath, lanIpv4())) {
         setState(State::Error, 0);
         emit signageFinished(false);
         return;
     }
+    m_signageOffset = offsetSec;
     m_serverUrl = m_server->url();
     emit serverChanged();
     setState(State::Working);
@@ -1156,27 +1263,65 @@ void Backend::pollSignage() {
         ++*pending;
         soapCall(tv.controlUrl, "GetTransportInfo", "<InstanceID>0</InstanceID>",
                  [this, tv, pending](bool ok, const QByteArray &body, int) {
-                     if (ok) {
-                         const QString state = transportStateFromXml(body);
-                         if (state == "STOPPED" || state == "NO_MEDIA_PRESENT" || state == "ERROR_OCCURRED") {
-                             setAndPlay(tv.controlUrl, [this, tv](bool played, int) {
-                                 if (!played) {
-                                     for (int i = 0; i < m_active.size(); ++i) {
-                                         if (m_active.at(i).controlUrl == tv.controlUrl
-                                             && ++m_active[i].failures >= 3)
-                                             m_active.remove(i);
-                                     }
-                                     if (m_active.isEmpty()) {
-                                         m_signage = false;
-                                         emit signageChanged();
-                                         setState(State::Error, 0);
-                                     }
-                                 }
-                             });
-                         }
+                     auto finishOne = [this, pending] {
+                         if (--*pending == 0)
+                             m_polling = false;
+                     };
+                     if (!ok) {
+                         finishOne();
+                         return;
                      }
-                     if (--*pending == 0)
-                         m_polling = false;
+                     const QString state = transportStateFromXml(body);
+                     if (state == "PLAYING" || state.startsWith("PAUSED")) {
+                         // Remember where this TV got to, so a failure, a
+                         // reboot, or a restart resumes here instead of at
+                         // the top of the loop.
+                         soapCall(tv.controlUrl, "GetPositionInfo", "<InstanceID>0</InstanceID>",
+                                  [this, finishOne](bool posOk, const QByteArray &posBody, int) {
+                                      if (posOk) {
+                                          // Positions are saved against the rendered loop's
+                                          // timeline, whatever file is being served this
+                                          // session (a rotated resume starts at the offset).
+                                          const double rotatedSec = relTimeToSeconds(tagText(posBody, "RelTime"));
+                                          const double duration = relTimeToSeconds(tagText(posBody, "TrackDuration"));
+                                          if (rotatedSec > 0 && duration > 0) {
+                                              const double original = std::fmod(m_signageOffset + rotatedSec, duration);
+                                              if (!m_hasSaved || qAbs(m_savedSec - original) >= 4) {
+                                                  const QFileInfo output(outputPath());
+                                                  m_savedSec = original;
+                                                  m_savedDuration = duration;
+                                                  m_savedSize = output.size();
+                                                  m_savedMtime = output.lastModified().toSecsSinceEpoch();
+                                                  m_hasSaved = true;
+                                                  savePositions();
+                                              }
+                                          }
+                                      }
+                                      finishOne();
+                                  });
+                         return;
+                     }
+                     if (state == "STOPPED" || state == "NO_MEDIA_PRESENT" || state == "ERROR_OCCURRED") {
+                         // Within this session the served file already starts at
+                         // the resume offset, so a plain replay continues the loop.
+                         setAndPlay(tv.controlUrl, [this, tv, finishOne](bool played, int) {
+                             if (!played) {
+                                 for (int i = 0; i < m_active.size(); ++i) {
+                                     if (m_active.at(i).controlUrl == tv.controlUrl
+                                         && ++m_active[i].failures >= 3)
+                                         m_active.remove(i);
+                                 }
+                                 if (m_active.isEmpty()) {
+                                     m_signage = false;
+                                     emit signageChanged();
+                                     setState(State::Error, 0);
+                                 }
+                             }
+                             finishOne();
+                         });
+                         return;
+                     }
+                     finishOne();
                  });
     }
     if (*pending == 0)
@@ -1186,6 +1331,13 @@ void Backend::pollSignage() {
 void Backend::stopSignage() {
     m_signageAfterRender = false;
     const QVector<ActiveTv> active = m_active;
+    // A deliberate stop restarts from the top next time; only a failure
+    // (this process dying, the TV dropping) keeps the saved position.
+    if (m_hasSaved) {
+        m_hasSaved = false;
+        m_savedSec = 0;
+        savePositions();
+    }
     m_active.clear();
     const bool wasSignage = m_signage;
     m_signage = false;

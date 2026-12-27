@@ -24,7 +24,12 @@ stream; Loop renders a playlist into a stream worth leaving on all day.
    ranges on port 18080; Loop finds TVs on the network (SSDP, then a direct
    subnet probe for routers that block multicast), and plays the loop URL
    on every checked TV via DLNA. A watchdog polls each TV and replays the
-   loop whenever it ends, for as long as Loop stays running.
+   loop whenever it ends, for as long as Loop stays running. While playing,
+   Loop also saves the playback position; if the host dies or the TV drops
+   and you start again, playback resumes from that position — Samsung's
+   player refuses `Seek`, so Loop re-renders the loop rotated to start
+   there and plays that. A deliberate **Stop signage** forgets the position
+   and the next start begins at the top.
 
 The machine running Loop is the signage host: keep it awake and Loop open
 (or `loop play` running) while the signs are up.

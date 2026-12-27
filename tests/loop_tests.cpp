@@ -63,6 +63,8 @@ struct FakeTv {
     QTcpServer server;
     QStringList actions;
     QString lastSetBody;
+    QString lastSeekTarget;
+    double positionSec = 83;
     QString transportState = "PLAYING";
     QMap<QTcpSocket *, QByteArray> buffers;
 
@@ -113,7 +115,8 @@ struct FakeTv {
                    "</service></serviceList></device></root>";
         } else {
             QString action;
-            for (const char *candidate : {"SetAVTransportURI", "GetTransportInfo", "Play", "Pause", "Stop"}) {
+            for (const char *candidate : {"SetAVTransportURI", "GetTransportInfo", "GetPositionInfo", "Seek",
+                                          "Play", "Pause", "Stop"}) {
                 if (headers.contains('#' + QString(candidate)))
                     action = candidate;
             }
@@ -126,8 +129,21 @@ struct FakeTv {
                 transportState = "PAUSED_PLAYBACK";
             else if (action == "Stop")
                 transportState = "STOPPED";
+            else if (action == "Seek") {
+                static const QRegularExpression target(R"(<Target>([^<]*)</Target>)");
+                lastSeekTarget = target.match(request).captured(1);
+                transportState = "PLAYING";
+            }
             QString inner;
-            if (action == "GetTransportInfo")
+            if (action == "GetPositionInfo") {
+                const long long total = qRound64(positionSec);
+                const QString relTime = QString("%1:%2:%3").arg(total / 3600)
+                                            .arg((total % 3600) / 60, 2, 10, QChar('0'))
+                                            .arg(total % 60, 2, 10, QChar('0'));
+                inner = "<Track>1</Track><TrackDuration>0:03:20</TrackDuration>"
+                        "<TrackURI>http://127.0.0.1/loop.mp4</TrackURI><RelTime>" + relTime
+                        + "</RelTime><AbsTime>" + relTime + "</AbsTime>";
+            } else if (action == "GetTransportInfo")
                 inner = "<CurrentTransportState>" + transportState + "</CurrentTransportState>"
                         "<CurrentTransportStatus>OK</CurrentTransportStatus><CurrentSpeed>1</CurrentSpeed>";
             body = envelope(action, inner);
@@ -321,6 +337,10 @@ private slots:
         QVERIFY(text.join(' ').contains("drawtext=fontfile=/f/Bold.ttf"));
         QVERIFY(text.join(' ').contains("color=c=0x14171d:s=1280x720:r=30"));
         QCOMPARE(Backend::concatListText({"/c/a'b.mp4"}), QString("file '/c/a'\\''b.mp4'\n"));
+        const QStringList rotation = Backend::rotationArgs("/c/loop.mp4", "/c/rotated.mp4", 14.5);
+        QVERIFY(rotation.contains("-ss"));
+        QVERIFY(rotation.contains("14.500"));
+        QVERIFY(rotation.join(' ').contains("concat=n=2:v=1:a=1"));
         QVERIFY(Backend::probeArgs("/x/a.mp4").contains("format=duration"));
     }
 
@@ -376,9 +396,25 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(backend.signageActive(), 8000);
         QVERIFY(tv.lastSetBody.contains("&lt;DIDL-Lite"));
         QVERIFY(tv.lastSetBody.contains("/loop.mp4"));
+
+        // A poll while playing remembers the position…
+        backend.pollNow();
+        QTRY_COMPARE_WITH_TIMEOUT(backend.resumePosition(), 83.0, 8000);
+        // …and after a failure the watchdog replays (the served file already
+        // starts at the resume offset, so no Seek is ever sent).
+        tv.transportState = "STOPPED";
+        backend.pollNow();
+        QTRY_VERIFY_WITH_TIMEOUT(tv.actions.count("Play") >= 2, 8000);
+        QVERIFY(tv.lastSeekTarget.isEmpty());
+        Backend reloaded(nullptr, dir.path());
+        reloaded.loadPlaylist();
+        QCOMPARE(reloaded.resumePosition(), 83.0);
+
         backend.stopSignage();
         QTRY_VERIFY_WITH_TIMEOUT(tv.actions.contains("Stop"), 8000);
         QTRY_VERIFY(!backend.signageActive());
+        // A deliberate stop forgets the position: next start is from the top.
+        QCOMPARE(backend.resumePosition(), 0.0);
 
         QString state;
         backend.rendererState(QUrl(tv.descriptionUrl()), [&state](const QString &result) { state = result; });

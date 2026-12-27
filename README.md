@@ -20,10 +20,18 @@ stream; Loop renders a playlist into a stream worth leaving on all day.
 2. **Render.** Press **Render loop** and ffmpeg turns every item into a
    segment at one resolution (720p or 1080p), one frame rate, one codec —
    H.264 Main profile with a silent AAC track where an item has no sound —
-   then concatenates them with faststart into a single `loop.mp4`. Text
-   slides are drawn with the system's first Sans font; clock slides and
-   placeholders are formatted from the moment the render starts, in the
-   Omarchy language.
+   then joins them with faststart into a single `loop.mp4`. Text slides are
+   drawn with the system's first Sans font; clock slides and placeholders
+   are formatted from the moment the render starts, in the Omarchy
+   language. Between items, the playlist's
+   **Transition** setting (off, 0.5s, 1s, or 2s; 1s by default) fades video
+   and audio together, so the loop runs one fade shorter per boundary than
+   the sum of its items — with the transition off, the old hard-cut
+   concatenation is copied through unchanged. Photos can drift instead of
+   sitting still: the master **Ken Burns** switch and each photo's own
+   checkbox turn a slow zoom in, zoom out, or pan on or off per photo.
+   Fades and photo motion re-encode, so that render takes longer; the
+   progress bar covers the join as well as the segments.
 3. **Serve + cast.** A small HTTP server in Loop serves that file with byte
    ranges on port 18080; Loop finds TVs on the network (SSDP, then a direct
    subnet probe for routers that block multicast), and plays the loop URL
@@ -75,11 +83,12 @@ the TV's call — the render normalizes everything it can (see below).
 
 1. **Add media** and/or **Add text slide** and/or **Add clock slide**
    (`Ctrl+O` / `Ctrl+T` / `Ctrl+Shift+T`).
-2. Optionally pick 720p or 1080p, then **Render loop**. The rendered loop
-   plays as a preview in the window (play/pause and scrub, muted) so text,
-   color, and order can be checked before anything reaches a TV; the
-   preview follows the playlist, so editing after a render clears it until
-   the next render.
+2. Optionally pick 720p or 1080p, a fade under **Transition**, and whether
+   photos drift (**Ken Burns**, per photo in the list too), then
+   **Render loop**. The rendered loop plays as a preview in the window
+   (play/pause and scrub, muted) so text, color, and order can be checked
+   before anything reaches a TV; the preview follows the playlist, so
+   editing after a render clears it until the next render.
 3. Check the TVs to show on, press **Start signage** (or `Space`).
    **Stop signage** ends playback everywhere.
 

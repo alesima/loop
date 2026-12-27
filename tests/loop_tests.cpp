@@ -507,6 +507,120 @@ private slots:
         QVERIFY(Backend::probeArgs("/x/a.mp4").contains("format=duration"));
     }
 
+    void kenBurnsAndFadeShapeFfmpegArgs() {
+        // Zooming in drifts 12% over the item; each direction moves the crop
+        // window its own way, and an unknown direction is a zoom in.
+        const QString zoomIn = Backend::kenBurnsFilter(1280, 720, 8, "in");
+        QVERIFY(zoomIn.contains("scale=2560:1440:force_original_aspect_ratio=decrease"));
+        QVERIFY(zoomIn.contains("pad=2560:1440:(ow-iw)/2:(oh-ih)/2"));
+        QVERIFY(zoomIn.contains("zoompan=z='1+0.12*on/239':x='(iw-iw/zoom)/2'"));
+        QVERIFY(zoomIn.contains(":d=240:fps=30:s=1280x720,format=yuv420p[v]"));
+        QVERIFY(Backend::kenBurnsFilter(1280, 720, 8, "out")
+                    .contains("zoompan=z='1.12-0.12*on/239':x='(iw-iw/zoom)/2'"));
+        QVERIFY(Backend::kenBurnsFilter(1280, 720, 8, "left")
+                    .contains("zoompan=z='1.12':x='(iw-iw/zoom)*(1-on/239)'"));
+        QVERIFY(Backend::kenBurnsFilter(1280, 720, 8, "right")
+                    .contains("zoompan=z='1.12':x='(iw-iw/zoom)*on/239'"));
+        QCOMPARE(Backend::kenBurnsFilter(1280, 720, 8, "sideways"), zoomIn);
+
+        const QStringList drift = Backend::imageSegmentArgs("/x/a.jpg", "/c/seg-0.mp4", 8, 1280, 720, true, "out");
+        QVERIFY(drift.join(' ').contains("zoompan="));
+        QVERIFY(!drift.contains("-loop"));
+        QVERIFY(drift.join(' ').contains("anullsrc"));
+        QVERIFY(drift.contains("-shortest"));
+        const QStringList still = Backend::imageSegmentArgs("/x/a.jpg", "/c/seg-0.mp4", 8, 1280, 720, false, "out");
+        QVERIFY(still.contains("-loop"));
+        QVERIFY(!still.join(' ').contains("zoompan="));
+
+        // The fade is capped by the shortest item it has to fit inside: the
+        // ends give a whole fade, the middle items only half of one each.
+        QCOMPARE(Backend::effectiveFadeSeconds({8, 6, 10}, 1.0), 1.0);
+        QCOMPARE(Backend::effectiveFadeSeconds({8, 6, 10}, 0.0), 0.0);
+        QCOMPARE(Backend::effectiveFadeSeconds({8, 2, 8}, 2.0), 1.0);
+        QCOMPARE(Backend::effectiveFadeSeconds({2, 8}, 5.0), 2.0);
+        QCOMPARE(Backend::effectiveFadeSeconds({8}, 1.0), 0.0);
+        QCOMPARE(Backend::plannedLoopDuration({8, 6, 10}, 1.0), 22.0);
+        QCOMPARE(Backend::plannedLoopDuration({8, 6, 10}, 0.0), 24.0);
+        QCOMPARE(Backend::plannedLoopDuration({8, 2, 8}, 2.0), 16.0);
+        QCOMPARE(Backend::plannedLoopDuration({8}, 1.0), 8.0);
+
+        // Video fades and audio fades land on the same boundaries; offsets
+        // walk the chained durations, and the pixel format is forced again
+        // after the chain for the Main-profile encoder.
+        const QStringList join = Backend::xfadeJoinArgs({"/c/seg-0.mp4", "/c/seg-1.mp4", "/c/seg-2.mp4"},
+                                                        {8, 6, 10}, 1.0, "/c/loop.mp4", 1280, 720);
+        const QString joined = join.join(' ');
+        QVERIFY(join.contains("/c/seg-0.mp4"));
+        QVERIFY(join.contains("/c/seg-2.mp4"));
+        QVERIFY(joined.contains("xfade=transition=fade:duration=1.000:offset=7.000"));
+        QVERIFY(joined.contains("xfade=transition=fade:duration=1.000:offset=12.000"));
+        QCOMPARE(joined.count("acrossfade=d=1.000"), 2);
+        QCOMPARE(joined.count("aformat=sample_fmts=fltp:channel_layouts=stereo"), 3);
+        QVERIFY(joined.contains("[0:v]scale=1280:720:flags=bicubic,fps=30,settb=AVTB,format=yuv420p[v0]"));
+        QVERIFY(joined.contains("[xv2]format=yuv420p[v]"));
+        QVERIFY(join.contains("[v]"));
+        QVERIFY(join.contains("[xa2]"));
+        QVERIFY(join.contains("libx264"));
+        QVERIFY(join.contains("+faststart"));
+        // No second item, no fade requested, or mismatched lists: no join.
+        QVERIFY(Backend::xfadeJoinArgs({"/c/seg-0.mp4"}, {8}, 1.0, "/c/loop.mp4", 1280, 720).isEmpty());
+        QVERIFY(Backend::xfadeJoinArgs({"/c/a.mp4", "/c/b.mp4"}, {8, 6}, 0.0, "/c/loop.mp4", 1280, 720).isEmpty());
+        QVERIFY(Backend::xfadeJoinArgs({"/c/a.mp4", "/c/b.mp4"}, {8}, 1.0, "/c/loop.mp4", 1280, 720).isEmpty());
+    }
+
+    void transitionSettingsPersistPerPlaylist() {
+        QTemporaryDir dir;
+        FakePicker picker;
+        Backend backend(&picker, dir.path());
+        backend.loadPlaylist();
+        QCOMPARE(backend.fadeSeconds(), 1.0);
+        QVERIFY(backend.kenBurns());
+        QVERIFY(write(dir.filePath("photo.jpg"), "not really a jpeg"));
+        backend.addMedia();
+        picker.select({QUrl::fromLocalFile(dir.filePath("photo.jpg"))});
+        backend.addTextSlide("Info", "Welcome", 10);
+        QCOMPARE(backend.items().size(), 2);
+        QVERIFY(backend.items().first().toMap().value("kenBurns").toBool());
+        QCOMPARE(backend.items().first().toMap().value("kenBurnsDirection").toString(), QString("in"));
+
+        backend.setFadeSeconds(2);
+        backend.setKenBurns(false);
+        backend.setItemKenBurns(0, false);
+        backend.setItemKenBurnsDirection(0, "out");
+        // A text slide has no photo to move, so its switches are ignored.
+        backend.setItemKenBurns(1, false);
+        backend.setItemKenBurnsDirection(1, "right");
+        QVERIFY(backend.items().at(1).toMap().value("kenBurns").toBool());
+        QCOMPARE(backend.items().at(1).toMap().value("kenBurnsDirection").toString(), QString("in"));
+
+        Backend reloaded(nullptr, dir.path());
+        reloaded.loadPlaylist();
+        QCOMPARE(reloaded.fadeSeconds(), 2.0);
+        QVERIFY(!reloaded.kenBurns());
+        QVERIFY(!reloaded.items().first().toMap().value("kenBurns").toBool());
+        QCOMPARE(reloaded.items().first().toMap().value("kenBurnsDirection").toString(), QString("out"));
+
+        reloaded.setFadeSeconds(99);
+        QCOMPARE(reloaded.fadeSeconds(), 5.0);
+        reloaded.setFadeSeconds(-1);
+        QCOMPARE(reloaded.fadeSeconds(), 0.0);
+        reloaded.setItemKenBurnsDirection(0, "sideways");
+        QCOMPARE(reloaded.items().first().toMap().value("kenBurnsDirection").toString(), QString("in"));
+        reloaded.cycleItemKenBurnsDirection(0);
+        QCOMPARE(reloaded.items().first().toMap().value("kenBurnsDirection").toString(), QString("out"));
+
+        // A playlist saved before transitions existed loads with the defaults.
+        QTemporaryDir oldDir;
+        QVERIFY(write(oldDir.filePath("playlist.json"),
+                      R"({"items":[{"kind":"text","title":"Old","text":"Body","duration":5}]})"));
+        Backend old(nullptr, oldDir.path());
+        old.loadPlaylist();
+        QCOMPARE(old.fadeSeconds(), 1.0);
+        QVERIFY(old.kenBurns());
+        QVERIFY(old.items().first().toMap().value("kenBurns").toBool());
+        QCOMPARE(old.items().first().toMap().value("kenBurnsDirection").toString(), QString("in"));
+    }
+
     void serverServesRangesAndDlnaHeaders() {
         QTemporaryDir dir;
         const QString path = dir.filePath("loop.mp4");
@@ -933,6 +1047,21 @@ private slots:
         QTRY_VERIFY(startButton->property("enabled").toBool());
         QCOMPARE(startButton->property("contentItem").value<QQuickItem *>()->property("color").value<QColor>(),
                  theme.accentForeground());
+
+        // The transition controls follow the backend's playlist settings.
+        auto *fadeCombo = item(window->contentItem(), "fadeCombo");
+        QVERIFY(fadeCombo);
+        QCOMPARE(fadeCombo->property("currentIndex").toInt(), 2);
+        auto *kenBurnsCheck = item(window->contentItem(), "kenBurnsCheck");
+        QVERIFY(kenBurnsCheck);
+        QVERIFY(kenBurnsCheck->property("checked").toBool());
+        backend.setFadeSeconds(0);
+        QTRY_COMPARE(fadeCombo->property("currentIndex").toInt(), 0);
+        backend.setKenBurns(false);
+        QTRY_VERIFY(!kenBurnsCheck->property("checked").toBool());
+        backend.setFadeSeconds(1);
+        backend.setKenBurns(true);
+
         QTest::keyClick(window, Qt::Key_Space);
         QTRY_VERIFY_WITH_TIMEOUT(tv.actions.contains("Play"), 8000);
         QTRY_VERIFY_WITH_TIMEOUT(backend.signageActive(), 8000);

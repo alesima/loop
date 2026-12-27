@@ -227,6 +227,22 @@ void Backend::refreshStatus() {
     }
 }
 
+QUrl Backend::previewUrl() const {
+    return m_previewAvailable ? QUrl::fromLocalFile(outputPath()) : QUrl();
+}
+
+void Backend::refreshPreview() {
+    // The preview shows the rendered loop itself, so it only exists while
+    // that file is current: a playlist edit (or a render in flight) makes
+    // the file stale, and playing it back would hide exactly the mistakes
+    // the preview is there to catch.
+    const bool now = !m_rendering && !m_dirty && QFileInfo::exists(outputPath());
+    if (now == m_previewAvailable)
+        return;
+    m_previewAvailable = now;
+    emit previewChanged();
+}
+
 void Backend::updatePollTimer() {
     if (m_monitoring && m_signage) {
         if (!m_poll->isActive())
@@ -248,6 +264,7 @@ void Backend::setResolutionHeight(int height) {
     m_resolutionHeight = clamped;
     m_dirty = true;
     emit resolutionChanged();
+    refreshPreview();
 }
 
 // --- playlist -----------------------------------------------------------------
@@ -328,6 +345,7 @@ void Backend::rebuildItemsCache() {
     }
     m_itemsCache = cache;
     emit itemsChanged();
+    refreshPreview();
 }
 
 void Backend::rebuildTvsCache() {
@@ -983,6 +1001,7 @@ void Backend::render() {
     }
     m_rendering = true;
     emit renderingChanged();
+    refreshPreview();
     setState(State::Rendering);
     m_jobIndex = 0;
     if (m_jobs.isEmpty())
@@ -1105,6 +1124,7 @@ void Backend::finishRender(bool ok) {
         m_signageAfterRender = false;
         setState(State::Error, -11);
     }
+    refreshPreview();
     emit renderFinished(ok);
     if (ok && m_signageAfterRender) {
         m_signageAfterRender = false;

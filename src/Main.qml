@@ -25,6 +25,12 @@ ApplicationWindow {
     readonly property int previewHeight: Math.min(200, Math.max(120, Math.round(height / 4)))
     property int selectedIndex: -1
 
+    function paddedNumbers(count) {
+        let numbers = [];
+        for (let i = 0; i < count; ++i)
+            numbers.push(i < 10 ? "0" + i : "" + i);
+        return numbers;
+    }
     function fadeOptionIndex(seconds) {
         let best = 0;
         let bestDelta = Number.MAX_VALUE;
@@ -48,7 +54,7 @@ ApplicationWindow {
     Shortcut {
         sequence: "Space"
         enabled: !win.typing
-        onActivated: backend.signageActive ? backend.stopSignage() : backend.startSignage()
+        onActivated: (backend.signageActive || backend.waitingForSchedule) ? backend.stopSignage() : backend.startSignage()
     }
     Shortcut { sequence: "Ctrl+O"; onActivated: backend.addMedia() }
     Shortcut { sequence: "Ctrl+T"; enabled: !win.typing; onActivated: slideDialog.open() }
@@ -168,6 +174,111 @@ ApplicationWindow {
                                                       : (theme.colors.muted || theme.foreground)
                     elide: Text.ElideRight
                 }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 12
+
+                Label {
+                    Layout.preferredWidth: implicitWidth
+                    text: qsTr("Schedule")
+                    font.bold: true
+                }
+                CheckBox {
+                    objectName: "scheduleCheck"
+                    checked: backend.scheduleEnabled
+                    focusPolicy: Qt.NoFocus
+                    onToggled: backend.scheduleEnabled = checked
+                }
+                Label {
+                    text: qsTr("From")
+                    color: theme.colors.muted || theme.foreground
+                }
+                ComboBox {
+                    objectName: "scheduleStartHourCombo"
+                    Layout.preferredWidth: 84
+                    model: win.paddedNumbers(24)
+                    currentIndex: backend.scheduleStartHour
+                    enabled: backend.scheduleEnabled
+                    Material.roundedScale: theme.radius
+                    focusPolicy: Qt.NoFocus
+                    onActivated: index => backend.setScheduleStartHour(index)
+                }
+                Label {
+                    text: ":"
+                    color: theme.colors.muted || theme.foreground
+                }
+                ComboBox {
+                    objectName: "scheduleStartMinuteCombo"
+                    Layout.preferredWidth: 84
+                    model: win.paddedNumbers(60)
+                    currentIndex: backend.scheduleStartMinute
+                    enabled: backend.scheduleEnabled
+                    Material.roundedScale: theme.radius
+                    focusPolicy: Qt.NoFocus
+                    onActivated: index => backend.setScheduleStartMinute(index)
+                }
+                Label {
+                    text: qsTr("to")
+                    color: theme.colors.muted || theme.foreground
+                }
+                ComboBox {
+                    objectName: "scheduleEndHourCombo"
+                    Layout.preferredWidth: 84
+                    model: win.paddedNumbers(24)
+                    currentIndex: backend.scheduleEndHour
+                    enabled: backend.scheduleEnabled
+                    Material.roundedScale: theme.radius
+                    focusPolicy: Qt.NoFocus
+                    onActivated: index => backend.setScheduleEndHour(index)
+                }
+                Label {
+                    text: ":"
+                    color: theme.colors.muted || theme.foreground
+                }
+                ComboBox {
+                    objectName: "scheduleEndMinuteCombo"
+                    Layout.preferredWidth: 84
+                    model: win.paddedNumbers(60)
+                    currentIndex: backend.scheduleEndMinute
+                    enabled: backend.scheduleEnabled
+                    Material.roundedScale: theme.radius
+                    focusPolicy: Qt.NoFocus
+                    onActivated: index => backend.setScheduleEndMinute(index)
+                }
+                Item { Layout.fillWidth: true }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 12
+                enabled: backend.scheduleEnabled
+
+                Label {
+                    Layout.preferredWidth: implicitWidth
+                    text: qsTr("Days")
+                    font.bold: true
+                }
+                Repeater {
+                    model: [
+                        { day: 0, label: qsTr("Mon") },
+                        { day: 1, label: qsTr("Tue") },
+                        { day: 2, label: qsTr("Wed") },
+                        { day: 3, label: qsTr("Thu") },
+                        { day: 4, label: qsTr("Fri") },
+                        { day: 5, label: qsTr("Sat") },
+                        { day: 6, label: qsTr("Sun") }
+                    ]
+                    delegate: CheckBox {
+                        required property var modelData
+                        text: modelData.label
+                        checked: backend.scheduleDays[modelData.day]
+                        focusPolicy: Qt.NoFocus
+                        onToggled: backend.setScheduleDay(modelData.day, checked)
+                    }
+                }
+                Item { Layout.fillWidth: true }
             }
 
             ListView {
@@ -408,7 +519,7 @@ ApplicationWindow {
                     highlighted: true
                     Material.roundedScale: theme.radius
                     focusPolicy: Qt.NoFocus
-                    enabled: backend.chosenCount > 0 && !backend.signageActive && !backend.rendering
+                    enabled: backend.chosenCount > 0 && !backend.signageActive && !backend.waitingForSchedule && !backend.rendering
                     onClicked: backend.startSignage()
                     contentItem: Label {
                         text: startButton.text
@@ -423,7 +534,7 @@ ApplicationWindow {
                     text: qsTr("Stop signage")
                     Material.roundedScale: theme.radius
                     focusPolicy: Qt.NoFocus
-                    enabled: backend.signageActive
+                    enabled: backend.signageActive || backend.signageWanted
                     onClicked: backend.stopSignage()
                 }
                 Item { Layout.fillWidth: true }

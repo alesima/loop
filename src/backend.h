@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QByteArray>
+#include <QDateTime>
 #include <QMap>
 #include <QObject>
 #include <QProcess>
@@ -43,6 +44,15 @@ class Backend : public QObject {
     Q_PROPERTY(bool watchFolderEnabled READ watchFolderEnabled WRITE setWatchFolderEnabled NOTIFY watchFolderChanged)
     Q_PROPERTY(QString watchStatusText READ watchStatusText NOTIFY watchFolderChanged)
     Q_PROPERTY(bool watchFolderProblem READ watchFolderProblem NOTIFY watchFolderChanged)
+    Q_PROPERTY(bool scheduleEnabled READ scheduleEnabled WRITE setScheduleEnabled NOTIFY scheduleChanged)
+    Q_PROPERTY(int scheduleStartHour READ scheduleStartHour WRITE setScheduleStartHour NOTIFY scheduleChanged)
+    Q_PROPERTY(int scheduleStartMinute READ scheduleStartMinute WRITE setScheduleStartMinute NOTIFY scheduleChanged)
+    Q_PROPERTY(int scheduleEndHour READ scheduleEndHour WRITE setScheduleEndHour NOTIFY scheduleChanged)
+    Q_PROPERTY(int scheduleEndMinute READ scheduleEndMinute WRITE setScheduleEndMinute NOTIFY scheduleChanged)
+    Q_PROPERTY(QVariantList scheduleDays READ scheduleDays NOTIFY scheduleChanged)
+    Q_PROPERTY(bool scheduleActiveNow READ scheduleActiveNow NOTIFY scheduleChanged)
+    Q_PROPERTY(bool signageWanted READ signageWanted NOTIFY scheduleChanged)
+    Q_PROPERTY(bool waitingForSchedule READ waitingForSchedule NOTIFY scheduleChanged)
 
 public:
     explicit Backend(FilePicker *picker = nullptr, const QString &appDataDir = {}, QObject *parent = nullptr);
@@ -76,6 +86,21 @@ public:
     Q_INVOKABLE void setWatchFolderEnabled(bool enabled);
     QString watchStatusText() const { return m_watchStatusText; }
     bool watchFolderProblem() const { return m_watchProblem; }
+    bool signageWanted() const { return m_wantSignage; }
+    void setSignageWanted(bool wanted);
+    bool waitingForSchedule() const { return m_state == State::Waiting; }
+    bool scheduleEnabled() const { return m_schedule.enabled; }
+    void setScheduleEnabled(bool enabled);
+    int scheduleStartHour() const { return m_schedule.startMin / 60; }
+    void setScheduleStartHour(int hour);
+    int scheduleStartMinute() const { return m_schedule.startMin % 60; }
+    void setScheduleStartMinute(int minute);
+    int scheduleEndHour() const { return m_schedule.endMin / 60; }
+    void setScheduleEndHour(int hour);
+    int scheduleEndMinute() const { return m_schedule.endMin % 60; }
+    void setScheduleEndMinute(int minute);
+    QVariantList scheduleDays() const;
+    bool scheduleActiveNow() const { return m_scheduleActiveNow; }
 
     void setTvDescriptionUrl(const QString &url);
     QString renderedPath() const { return outputPath(); }
@@ -102,6 +127,35 @@ public:
     Q_INVOKABLE void setMonitoring(bool active);
     Q_INVOKABLE void chooseWatchFolder();
     Q_INVOKABLE void setWatchFolder(const QString &path);
+    Q_INVOKABLE void setScheduleDay(int index, bool enabled);
+    Q_INVOKABLE void evaluateSchedule();
+
+    // The weekly showing window, Monday first. Start after end means the
+    // window runs overnight into the next day; equal start and end means
+    // the whole of each listed day.
+    struct Schedule {
+        bool enabled = false;
+        int startMin = 8 * 60;
+        int endMin = 18 * 60;
+        bool days[7] = {true, true, true, true, true, false, false};
+    };
+    static bool isWithinSchedule(const Schedule &schedule, const QDateTime &when);
+
+    // The user systemd service, as pure text and file work: the CLI passes
+    // the real config directory and systemctl, tests pass their own.
+    struct ServiceInfo {
+        bool installed = false;
+        bool enabled = false;
+        bool active = false;
+        QString unitPath;
+    };
+    static QString serviceUnitContents(const QString &executablePath);
+    static QString serviceUnitPath(const QString &configHome);
+    static bool installServiceUnit(const QString &configHome, const QString &executablePath,
+                                   const QString &systemctl, QString *error = nullptr);
+    static bool uninstallServiceUnit(const QString &configHome, const QString &systemctl,
+                                     QString *error = nullptr);
+    static ServiceInfo serviceStatus(const QString &configHome, const QString &systemctl);
 
     // Pure helpers, tested without any device or running ffmpeg.
     static QString kindForPath(const QString &path);
@@ -165,6 +219,7 @@ signals:
     void settingsChanged();
     void statusChanged();
     void watchFolderChanged();
+    void scheduleChanged();
     void scanFinished();
     void renderFinished(bool ok);
     void signageFinished(bool ok);
@@ -199,7 +254,7 @@ private:
         QString controlUrl;
         int failures = 0;
     };
-    enum class State { Idle, Scanning, Ready, Working, Rendering, Rendered, Signage, Stopped, Error };
+    enum class State { Idle, Scanning, Ready, Working, Rendering, Rendered, Signage, Waiting, Stopped, Error };
     using ReplyCallback = std::function<void(bool, const QByteArray &, int)>;
 
     void setState(State state, int errorCode = 0, const QString &errorArg = {});
@@ -227,6 +282,15 @@ private:
     void startRender();
     void runNextJob();
     void finishRender(bool ok);
+    void loadSettings();
+    void saveSettings();
+    bool reloadSettingsIfChanged();
+    QString settingsPath() const;
+    // Stops the TVs and the server without a deliberate stop's forgetting:
+    // the schedule ended, so the intent and the saved position survive
+    // until the next window. A deliberate external stop passes forget=true.
+    void stopPlayback(bool forgetPosition = false);
+    void sendStopToActive(const QVector<ActiveTv> &active);
     void beginSignage();
     void startNextTv();
     void castToTv(int tvIndex);
@@ -241,6 +305,11 @@ private:
 
     FilePicker *m_picker = nullptr;
     LoopServer *m_server = nullptr;
+    QTimer *m_scheduleTimer = nullptr;
+    Schedule m_schedule;
+    bool m_scheduleActiveNow = true;
+    bool m_wantSignage = false;
+    qint64 m_settingsMtime = 0;
     QNetworkAccessManager *m_net = nullptr;
     QUdpSocket *m_ssdp = nullptr;
     QTimer *m_ssdpTimer = nullptr;

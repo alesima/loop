@@ -45,7 +45,7 @@ ApplicationWindow {
     }
     // Single-key shortcuts give way while the slide dialog is open, or typing
     // in its fields would fire them.
-    readonly property bool typing: slideDialog.opened
+    readonly property bool typing: slideDialog.opened || clockDialog.opened
 
     onActiveChanged: backend.setMonitoring(active)
 
@@ -58,6 +58,7 @@ ApplicationWindow {
     }
     Shortcut { sequence: "Ctrl+O"; onActivated: backend.addMedia() }
     Shortcut { sequence: "Ctrl+T"; enabled: !win.typing; onActivated: slideDialog.open() }
+    Shortcut { sequence: "Ctrl+Shift+T"; enabled: !win.typing; onActivated: clockDialog.open() }
     Shortcut { sequence: "Ctrl+R"; onActivated: backend.scan() }
     Shortcut {
         sequence: "Delete"
@@ -314,7 +315,7 @@ ApplicationWindow {
 
                         Label {
                             Layout.preferredWidth: 52
-                            text: modelData.kind === "image" ? qsTr("Image") : modelData.kind === "video" ? qsTr("Video") : qsTr("Text")
+                            text: modelData.kind === "image" ? qsTr("Image") : modelData.kind === "video" ? qsTr("Video") : modelData.kind === "clock" ? qsTr("Clock") : qsTr("Text")
                             color: theme.colors.muted || theme.foreground
                             font.pixelSize: 12
                         }
@@ -379,7 +380,7 @@ ApplicationWindow {
                 horizontalAlignment: Text.AlignHCenter
                 verticalAlignment: Text.AlignVCenter
                 wrapMode: Text.Wrap
-                text: qsTr("Add photos, videos, or a text slide to begin")
+                text: qsTr("Add photos, videos, a text slide, or a clock to begin")
                 color: theme.colors.muted || theme.foreground
             }
 
@@ -400,6 +401,13 @@ ApplicationWindow {
                     Material.roundedScale: theme.radius
                     focusPolicy: Qt.NoFocus
                     onClicked: slideDialog.open()
+                }
+                Button {
+                    objectName: "addClockButton"
+                    text: qsTr("Add clock slide")
+                    Material.roundedScale: theme.radius
+                    focusPolicy: Qt.NoFocus
+                    onClicked: clockDialog.open()
                 }
                 Button {
                     objectName: "renderButton"
@@ -604,6 +612,91 @@ ApplicationWindow {
         }
     }
 
+    Dialog {
+        id: clockDialog
+        objectName: "clockDialog"
+        anchors.centerIn: Overlay.overlay
+        modal: true
+        focus: true
+        title: qsTr("Clock slide")
+        Material.roundedScale: theme.radius
+        background: Rectangle {
+            color: theme.background
+            border.color: theme.colors.selection
+            radius: theme.radius
+        }
+        standardButtons: Dialog.Ok | Dialog.Cancel
+        onOpened: {
+            clockTimeField.text = "HH:mm";
+            clockDateField.text = "dddd, d MMMM yyyy";
+            clockDurationSpin.value = 8;
+            clockRefreshSpin.value = 0;
+            clockTimeField.forceActiveFocus();
+        }
+        onAccepted: backend.addClockSlide(clockTimeField.text, clockDateField.text, clockDurationSpin.value, clockRefreshSpin.value)
+
+        ColumnLayout {
+            implicitWidth: 420
+            spacing: 12
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            TextField {
+                id: clockTimeField
+                objectName: "clockTimeField"
+                Layout.fillWidth: true
+                placeholderText: qsTr("Time format")
+                Material.roundedScale: theme.radius
+            }
+            TextField {
+                id: clockDateField
+                objectName: "clockDateField"
+                Layout.fillWidth: true
+                placeholderText: qsTr("Date format")
+                Material.roundedScale: theme.radius
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 12
+
+                Label { text: qsTr("Duration") }
+                SpinBox {
+                    id: clockDurationSpin
+                    objectName: "clockDurationSpin"
+                    from: 2
+                    to: 600
+                    value: 8
+                    Material.roundedScale: theme.radius
+                }
+                Label { text: qsTr("seconds") }
+                Item { Layout.fillWidth: true }
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 12
+
+                Label { text: qsTr("Refresh every") }
+                SpinBox {
+                    id: clockRefreshSpin
+                    objectName: "clockRefreshSpin"
+                    from: 0
+                    to: 86400
+                    value: 0
+                    Material.roundedScale: theme.radius
+                }
+                Label { text: qsTr("seconds (0 = auto)") }
+                Item { Layout.fillWidth: true }
+            }
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                text: qsTr("Qt format, for example HH:mm:ss. Text slides support {time}, {date} and {weekday}.")
+                color: theme.colors.muted || theme.foreground
+                font.pixelSize: 12
+            }
+        }
+    }
+
     Popup {
         id: help
         objectName: "help"
@@ -627,6 +720,7 @@ ApplicationWindow {
                     { keys: "Space", action: qsTr("Start or stop signage") },
                     { keys: "Ctrl+O", action: qsTr("Add media") },
                     { keys: "Ctrl+T", action: qsTr("Add a text slide") },
+                    { keys: "Ctrl+Shift+T", action: qsTr("Add clock slide") },
                     { keys: "Delete", action: qsTr("Remove the selected item") },
                     { keys: "Ctrl+R", action: qsTr("Scan for TVs") },
                     { keys: "?", action: qsTr("Show or hide the shortcuts") },

@@ -6,7 +6,7 @@ import QtQuick.Layouts
 ApplicationWindow {
     id: win
     width: 760
-    height: 760
+    height: 820
     minimumWidth: 620
     minimumHeight: 600
     visible: true
@@ -37,9 +37,16 @@ ApplicationWindow {
         }
         return best;
     }
-    // Single-key shortcuts give way while the slide dialog is open, or typing
-    // in its fields would fire them.
-    readonly property bool typing: slideDialog.opened
+    function profileIndexForId(profileId) {
+        for (let i = 0; i < backend.profiles.length; ++i) {
+            if (backend.profiles[i].id === profileId)
+                return i;
+        }
+        return 0;
+    }
+    // Single-key shortcuts give way while a dialog with a text field is
+    // open, or typing in its fields would fire them.
+    readonly property bool typing: slideDialog.opened || profileDialog.opened
 
     onActiveChanged: backend.setMonitoring(active)
 
@@ -85,6 +92,56 @@ ApplicationWindow {
                 wrapMode: Text.Wrap
                 text: backend.statusText
                 color: theme.colors.muted || theme.foreground
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 12
+
+                Label {
+                    Layout.preferredWidth: implicitWidth
+                    text: qsTr("Playlist profile")
+                    font.bold: true
+                }
+                ComboBox {
+                    objectName: "profileCombo"
+                    model: backend.profileNames
+                    currentIndex: backend.currentProfileIndex
+                    enabled: !backend.rendering && !backend.signageActive
+                    Material.roundedScale: theme.radius
+                    focusPolicy: Qt.NoFocus
+                    onActivated: index => backend.setCurrentProfileIndex(index)
+                }
+                Button {
+                    objectName: "newProfileButton"
+                    text: qsTr("New profile")
+                    Material.roundedScale: theme.radius
+                    focusPolicy: Qt.NoFocus
+                    enabled: !backend.rendering && !backend.signageActive
+                    onClicked: {
+                        profileDialog.editing = false;
+                        profileDialog.open();
+                    }
+                }
+                Button {
+                    objectName: "renameProfileButton"
+                    text: qsTr("Rename profile")
+                    Material.roundedScale: theme.radius
+                    focusPolicy: Qt.NoFocus
+                    onClicked: {
+                        profileDialog.editing = true;
+                        profileDialog.open();
+                    }
+                }
+                Button {
+                    objectName: "deleteProfileButton"
+                    text: qsTr("Delete profile")
+                    Material.roundedScale: theme.radius
+                    focusPolicy: Qt.NoFocus
+                    enabled: backend.profiles.length > 1 && !backend.rendering && !backend.signageActive
+                    onClicked: deleteProfileDialog.open()
+                }
+                Item { Layout.fillWidth: true }
             }
 
             RowLayout {
@@ -386,6 +443,19 @@ ApplicationWindow {
                         text: modelData.model !== "" ? modelData.name + " (" + modelData.model + ")" : modelData.name
                         elide: Text.ElideRight
                     }
+                    ComboBox {
+                        objectName: "tvProfileCombo"
+                        Layout.preferredWidth: 150
+                        model: backend.profileNames
+                        currentIndex: win.profileIndexForId(modelData.profileId)
+                        enabled: !backend.signageActive && !backend.rendering
+                        Material.roundedScale: theme.radius
+                        focusPolicy: Qt.NoFocus
+                        onActivated: idx => {
+                            if (idx >= 0 && idx < backend.profiles.length)
+                                backend.setTvProfile(index, backend.profiles[idx].id);
+                        }
+                    }
                 }
             }
 
@@ -427,6 +497,80 @@ ApplicationWindow {
                     onClicked: backend.stopSignage()
                 }
                 Item { Layout.fillWidth: true }
+            }
+        }
+    }
+
+    Dialog {
+        id: profileDialog
+        objectName: "profileDialog"
+        property bool editing: false
+        anchors.centerIn: Overlay.overlay
+        modal: true
+        focus: true
+        title: editing ? qsTr("Rename profile") : qsTr("New profile")
+        Material.roundedScale: theme.radius
+        background: Rectangle {
+            color: theme.background
+            border.color: theme.colors.selection
+            radius: theme.radius
+        }
+        standardButtons: Dialog.Ok | Dialog.Cancel
+        onOpened: {
+            profileNameField.text = editing ? backend.currentProfileName : "";
+            profileNameField.forceActiveFocus();
+        }
+        onAccepted: {
+            if (editing) {
+                backend.renameProfile(backend.currentProfileId, profileNameField.text);
+            } else {
+                const profileId = backend.addProfile(profileNameField.text);
+                if (profileId !== "")
+                    backend.setCurrentProfile(profileId);
+            }
+        }
+
+        ColumnLayout {
+            implicitWidth: 420
+            spacing: 12
+            LayoutMirroring.enabled: win.rightToLeft
+
+            TextField {
+                id: profileNameField
+                objectName: "profileNameField"
+                Layout.fillWidth: true
+                placeholderText: qsTr("Profile name")
+                Material.roundedScale: theme.radius
+            }
+        }
+    }
+
+    Dialog {
+        id: deleteProfileDialog
+        objectName: "deleteProfileDialog"
+        anchors.centerIn: Overlay.overlay
+        modal: true
+        focus: true
+        title: qsTr("Delete profile")
+        Material.roundedScale: theme.radius
+        background: Rectangle {
+            color: theme.background
+            border.color: theme.colors.selection
+            radius: theme.radius
+        }
+        standardButtons: Dialog.Ok | Dialog.Cancel
+        onAccepted: backend.removeProfile(backend.currentProfileId)
+
+        ColumnLayout {
+            implicitWidth: 420
+            spacing: 12
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                text: qsTr("Delete this profile? Its rendered loop is removed and its TVs move to another profile.")
             }
         }
     }

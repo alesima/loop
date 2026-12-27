@@ -98,7 +98,7 @@ Backend::Backend(FilePicker *picker, const QString &appDataDir, QObject *parent)
     m_watchTimer->setInterval(1000);
     connect(m_watchWatcher, &QFileSystemWatcher::directoryChanged, this, [this] {
         // A burst of drops into the folder is one change, not many renders.
-        if (m_watchFolderEnabled && !m_watchFolder.isEmpty())
+        if (watchFolderEnabled() && !watchFolder().isEmpty())
             m_watchTimer->start(1000);
     });
     connect(m_watchTimer, &QTimer::timeout, this, [this] { syncWatchFolder(); });
@@ -176,12 +176,19 @@ Backend::Backend(FilePicker *picker, const QString &appDataDir, QObject *parent)
             fetchDescription(url, [this, url](bool ok, const QString &name, const QString &model,
                                               const QString &control) {
                 if (ok && m_scanning) {
-                    m_scanResults.append(Tv{name, model, url.toString(), control, true});
+                    m_scanResults.append(Tv{name, model, url.toString(), control, true, {}});
                     rebuildTvsCache();
                 }
             });
         }
     });
+    // Before any playlist is loaded the getters already read one Default
+    // profile, so they never dereference a profile that is not there.
+    Profile fallback;
+    fallback.id = QStringLiteral("default");
+    fallback.name = QStringLiteral("Default");
+    m_profiles.append(fallback);
+    rebuildProfilesCache();
     refreshStatus();
 }
 
@@ -204,7 +211,8 @@ void Backend::refreshStatus() {
     QString text;
     switch (m_state) {
     case State::Idle:
-        text = m_items.isEmpty() ? tr("Add media, then render the loop.") : tr("Playlist ready. Render the loop.");
+        text = currentItems().isEmpty() ? tr("Add media, then render the loop.")
+                                        : tr("Playlist ready. Render the loop.");
         break;
     case State::Scanning:
         text = tr("Scanning for TVs…");
@@ -262,11 +270,13 @@ QUrl Backend::previewUrl() const {
 }
 
 void Backend::refreshPreview() {
-    // The preview shows the rendered loop itself, so it only exists while
-    // that file is current: a playlist edit (or a render in flight) makes
-    // the file stale, and playing it back would hide exactly the mistakes
-    // the preview is there to catch.
-    const bool now = !m_rendering && !m_dirty && QFileInfo::exists(outputPath());
+    // The preview shows the current profile's rendered loop itself, so it
+    // only exists while that file is current: an edit to this profile (or
+    // a render in flight) makes the file stale, and playing it back would
+    // hide exactly the mistakes the preview is there to catch.
+    const Profile *current = currentProfile();
+    const bool now = !m_rendering && current && !current->dirty
+                     && QFileInfo::exists(outputPath(current->id));
     if (now == m_previewAvailable)
         return;
     m_previewAvailable = now;
@@ -292,28 +302,57 @@ void Backend::setResolutionHeight(int height) {
     if (clamped == m_resolutionHeight)
         return;
     m_resolutionHeight = clamped;
-    m_dirty = true;
+    // Resolution is a render-time choice for every profile, so every
+    // rendered loop is stale at the old size until it is rendered again.
+    for (Profile &profile : m_profiles)
+        profile.dirty = true;
     emit resolutionChanged();
     refreshPreview();
 }
 
+double Backend::fadeSeconds() const {
+    const Profile *current = currentProfile();
+    return current ? current->fadeSeconds : 1.0;
+}
+
 void Backend::setFadeSeconds(double seconds) {
-    const double clamped = qBound(0.0, seconds, 5.0);
-    if (qAbs(clamped - m_fadeSeconds) < 0.001)
+    Profile *current = currentProfile();
+    if (!current)
         return;
-    m_fadeSeconds = clamped;
-    m_dirty = true;
+    const double clamped = qBound(0.0, seconds, 5.0);
+    if (qAbs(clamped - current->fadeSeconds) < 0.001)
+        return;
+    current->fadeSeconds = clamped;
+    current->dirty = true;
     emit settingsChanged();
     savePlaylist();
+    refreshPreview();
+}
+
+bool Backend::kenBurns() const {
+    const Profile *current = currentProfile();
+    return current ? current->kenBurns : true;
 }
 
 void Backend::setKenBurns(bool enabled) {
-    if (enabled == m_kenBurns)
+    Profile *current = currentProfile();
+    if (!current || enabled == current->kenBurns)
         return;
-    m_kenBurns = enabled;
-    m_dirty = true;
+    current->kenBurns = enabled;
+    current->dirty = true;
     emit settingsChanged();
     savePlaylist();
+    refreshPreview();
+}
+
+QString Backend::watchFolder() const {
+    const Profile *current = currentProfile();
+    return current ? current->watchFolder : QString();
+}
+
+bool Backend::watchFolderEnabled() const {
+    const Profile *current = currentProfile();
+    return current ? current->watchFolderEnabled : false;
 }
 
 // --- playlist -----------------------------------------------------------------
@@ -324,25 +363,186 @@ QString Backend::appDir() const {
     return QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
 }
 
+QString Backend::loopFileNameForProfile(const QString &profileId) {
+    return profileId == QStringLiteral("default") || profileId.isEmpty()
+               ? QStringLiteral("loop.mp4")
+               : QStringLiteral("loop-%1.mp4").arg(profileId);
+}
+
+QString Backend::routeForProfile(const QString &profileId) {
+    return '/' + loopFileNameForProfile(profileId);
+}
+
+QString Backend::nextProfileId(const QStringList &existingIds) {
+    int highest = 1;
+    for (const QString &id : existingIds) {
+        const QString suffix = id.startsWith(QStringLiteral("profile-")) ? id.mid(8) : QString();
+        bool numeric = false;
+        const int number = suffix.toInt(&numeric);
+        if (numeric)
+            highest = qMax(highest, number);
+    }
+    QString candidate;
+    do {
+        candidate = QStringLiteral("profile-%1").arg(++highest);
+    } while (existingIds.contains(candidate));
+    return candidate;
+}
+
 QString Backend::outputPath() const {
-    return appDir() + "/loop.mp4";
+    return outputPath(currentProfileId());
+}
+
+QString Backend::outputPath(const QString &profileId) const {
+    return appDir() + '/' + loopFileNameForProfile(profileId);
 }
 
 QString Backend::cacheDir() const {
     return appDir() + "/render";
 }
 
+Backend::Profile *Backend::currentProfile() {
+    return profileById(m_currentProfileId);
+}
+
+const Backend::Profile *Backend::currentProfile() const {
+    return profileById(m_currentProfileId);
+}
+
+Backend::Profile *Backend::profileById(const QString &profileId) {
+    for (Profile &profile : m_profiles) {
+        if (profile.id == profileId)
+            return &profile;
+    }
+    return m_profiles.isEmpty() ? nullptr : &m_profiles.first();
+}
+
+const Backend::Profile *Backend::profileById(const QString &profileId) const {
+    for (const Profile &profile : m_profiles) {
+        if (profile.id == profileId)
+            return &profile;
+    }
+    return m_profiles.isEmpty() ? nullptr : &m_profiles.first();
+}
+
+QVector<Backend::Item> &Backend::currentItems() {
+    Profile *current = currentProfile();
+    if (!current) {
+        Profile fallback;
+        fallback.id = QStringLiteral("default");
+        fallback.name = QStringLiteral("Default");
+        m_profiles.append(fallback);
+        m_currentProfileId = fallback.id;
+        current = &m_profiles.last();
+    }
+    return current->items;
+}
+
+void Backend::markDirty(const QString &profileId) {
+    if (Profile *profile = profileById(profileId))
+        profile->dirty = true;
+}
+
+void Backend::markCurrentDirty() {
+    markDirty(m_currentProfileId);
+}
+
+QString Backend::uniqueProfileName(const QString &base, const QString &ignoreProfileId) const {
+    QString taken;
+    for (const Profile &profile : m_profiles) {
+        if (profile.id != ignoreProfileId)
+            taken += profile.name + '\n';
+    }
+    QStringList used = taken.split('\n');
+    if (!used.contains(base))
+        return base;
+    for (int suffix = 2;; ++suffix) {
+        const QString candidate = QStringLiteral("%1 (%2)").arg(base).arg(suffix);
+        if (!used.contains(candidate))
+            return candidate;
+    }
+}
+
+QString Backend::resolvedProfileId(const Tv &tv) const {
+    const QString assigned = m_tvProfiles.value(tv.descriptionUrl);
+    if (!assigned.isEmpty() && profileById(assigned) && profileById(assigned)->id == assigned)
+        return assigned;
+    if (!tv.profileId.isEmpty() && profileById(tv.profileId) && profileById(tv.profileId)->id == tv.profileId)
+        return tv.profileId;
+    return currentProfileId();
+}
+
+void Backend::applyTvProfileAssignments() {
+    for (Tv &tv : m_tvs)
+        tv.profileId = resolvedProfileId(tv);
+}
+
+QStringList Backend::neededProfileIds() const {
+    QStringList ids;
+    for (const Tv &tv : m_tvs) {
+        if (!tv.chosen)
+            continue;
+        const QString id = resolvedProfileId(tv);
+        if (!ids.contains(id))
+            ids.append(id);
+    }
+    return ids;
+}
+
+QString Backend::renderedPath() const {
+    return outputPath(currentProfileId());
+}
+
+QString Backend::profileServerUrl(const QString &profileId) const {
+    return m_server ? m_server->urlForRoute(routeForProfile(profileId.isEmpty() ? currentProfileId() : profileId))
+                    : QString();
+}
+
+void Backend::loadTvProfileAssignments() {
+    QFile file(appDir() + "/playlist.json");
+    if (!file.open(QIODevice::ReadOnly))
+        return;
+    const QJsonObject root = QJsonDocument::fromJson(file.readAll()).object();
+    const QJsonArray savedProfiles = root.value("profiles").toArray();
+    QVector<Profile> profiles;
+    for (const QJsonValue &value : savedProfiles) {
+        const QJsonObject object = value.toObject();
+        Profile profile;
+        profile.id = object.value("id").toString().trimmed();
+        profile.name = object.value("name").toString().trimmed();
+        if (!profile.id.isEmpty())
+            profiles.append(profile);
+    }
+    if (!profiles.isEmpty() && currentItems().isEmpty()
+        && m_profiles.size() == 1 && m_profiles.first().items.isEmpty())
+        m_profiles = profiles;
+    const QJsonObject assignments = root.value("tvProfiles").toObject();
+    for (auto it = assignments.begin(); it != assignments.end(); ++it)
+        m_tvProfiles.insert(it.key(), it.value().toString());
+    const QString current = root.value("currentProfile").toString();
+    if (profileById(current) && profileById(current)->id == current)
+        m_currentProfileId = current;
+    rebuildProfilesCache();
+}
+
+QString Backend::profileIdForTv(const QString &descriptionUrl) const {
+    for (const Tv &tv : m_tvs) {
+        if (tv.descriptionUrl == descriptionUrl)
+            return resolvedProfileId(tv);
+    }
+    const QString assigned = m_tvProfiles.value(descriptionUrl);
+    if (!assigned.isEmpty() && profileById(assigned) && profileById(assigned)->id == assigned)
+        return assigned;
+    return currentProfileId();
+}
+
 void Backend::loadPlaylist() {
     QDir().mkpath(appDir());
-    m_items.clear();
-    QFile file(appDir() + "/playlist.json");
-    if (file.open(QIODevice::ReadOnly)) {
-        const QJsonObject root = QJsonDocument::fromJson(file.readAll()).object();
-        // Playlists saved before transitions existed have neither key, so the
-        // one-second fade and photo motion simply become the defaults.
-        m_fadeSeconds = qBound(0.0, root.value("fadeSeconds").toDouble(1.0), 5.0);
-        m_kenBurns = root.value("kenBurns").toBool(true);
-        for (const QJsonValue &value : root.value("items").toArray()) {
+    m_profiles.clear();
+    m_tvProfiles.clear();
+    auto parseItems = [](const QJsonArray &array) {
+        QVector<Item> items;
+        for (const QJsonValue &value : array) {
             const QJsonObject object = value.toObject();
             Item item;
             item.kind = object.value("kind").toString();
@@ -354,26 +554,85 @@ void Backend::loadPlaylist() {
             item.kenBurnsDirection = normalizedKenBurnsDirection(object.value("kenBurnsDirection").toString());
             item.fromWatch = object.value("watch").toBool();
             if (item.kind == "image" || item.kind == "video" || item.kind == "text")
-                m_items.append(item);
+                items.append(item);
         }
-        m_watchFolder = cleanWatchPath(root.value("watchFolder").toString());
-        m_watchFolderEnabled = root.value("watchFolderEnabled").toBool();
+        return items;
+    };
+    auto parseProfile = [&parseItems](const QJsonObject &object) {
+        Profile profile;
+        // Playlists saved before transitions existed have neither key, so
+        // the one-second fade and photo motion simply become the defaults.
+        profile.fadeSeconds = qBound(0.0, object.value("fadeSeconds").toDouble(1.0), 5.0);
+        profile.kenBurns = object.value("kenBurns").toBool(true);
+        profile.items = parseItems(object.value("items").toArray());
+        profile.watchFolder = cleanWatchPath(object.value("watchFolder").toString());
+        profile.watchFolderEnabled = object.value("watchFolderEnabled").toBool();
+        if (profile.watchFolder.isEmpty())
+            profile.watchFolderEnabled = false;
+        return profile;
+    };
+
+    QJsonObject root;
+    QFile file(appDir() + "/playlist.json");
+    if (file.open(QIODevice::ReadOnly))
+        root = QJsonDocument::fromJson(file.readAll()).object();
+
+    const QJsonArray savedProfiles = root.value("profiles").toArray();
+    QStringList usedIds;
+    if (!savedProfiles.isEmpty()) {
+        for (const QJsonValue &value : savedProfiles) {
+            const QJsonObject object = value.toObject();
+            Profile profile = parseProfile(object);
+            profile.id = object.value("id").toString().trimmed();
+            profile.name = object.value("name").toString().trimmed();
+            if (profile.id.isEmpty() || usedIds.contains(profile.id))
+                profile.id = nextProfileId(usedIds);
+            if (profile.name.isEmpty())
+                profile.name = profile.id == QStringLiteral("default") ? QStringLiteral("Default") : profile.id;
+            usedIds.append(profile.id);
+            m_profiles.append(profile);
+        }
+        const QJsonObject savedAssignments = root.value("tvProfiles").toObject();
+        for (auto it = savedAssignments.begin(); it != savedAssignments.end(); ++it)
+            m_tvProfiles.insert(it.key(), it.value().toString());
+    } else {
+        // Migration: the single playlist saved before profiles existed —
+        // its items, transition, photo motion, and watch folder — becomes
+        // the Default profile, keeping its loop.mp4 file name, so an
+        // upgraded install loses nothing and re-renders nothing.
+        Profile migrated = parseProfile(root);
+        migrated.id = QStringLiteral("default");
+        migrated.name = QStringLiteral("Default");
+        m_profiles.append(migrated);
     }
-    if (m_watchFolder.isEmpty())
-        m_watchFolderEnabled = false;
+    if (m_profiles.isEmpty()) {
+        Profile fallback;
+        fallback.id = QStringLiteral("default");
+        fallback.name = QStringLiteral("Default");
+        m_profiles.append(fallback);
+    }
+    m_currentProfileId = root.value("currentProfile").toString();
+    if (!profileById(m_currentProfileId) || profileById(m_currentProfileId)->id != m_currentProfileId)
+        m_currentProfileId = m_profiles.first().id;
+    for (Profile &profile : m_profiles)
+        profile.dirty = !QFileInfo::exists(outputPath(profile.id));
+
     // A fresh load re-baselines the folder: the first sync after it adopts
     // what is there without counting it as a change worth a re-render.
     m_watchSeen.clear();
     m_watchApplied.clear();
     m_watchSyncPending = false;
-    m_watchState = m_watchFolderEnabled ? WatchState::Watching : WatchState::Off;
+    m_watchState = watchFolderEnabled() ? WatchState::Watching : WatchState::Off;
     configureWatchWatcher();
     loadPositions();
+    applyTvProfileAssignments();
     emit settingsChanged();
-    m_dirty = !QFileInfo::exists(outputPath());
+    rebuildProfilesCache();
     rebuildItemsCache();
+    if (!m_tvs.isEmpty())
+        rebuildTvsCache();
     refreshWatchStatus();
-    if (m_watchFolderEnabled && !m_watchFolder.isEmpty())
+    if (watchFolderEnabled() && !watchFolder().isEmpty())
         m_watchTimer->start(1);
     if (m_state == State::Idle)
         refreshStatus();
@@ -381,33 +640,229 @@ void Backend::loadPlaylist() {
 
 void Backend::savePlaylist() {
     QDir().mkpath(appDir());
-    QJsonArray array;
-    for (const Item &item : m_items) {
-        array.append(QJsonObject{{"kind", item.kind},
-                                 {"path", item.path},
-                                 {"title", item.title},
-                                 {"text", item.text},
-                                 {"duration", item.duration},
-                                 {"kenBurns", item.kenBurns},
-                                 {"kenBurnsDirection", item.kenBurnsDirection},
-                                 {"watch", item.fromWatch}});
+    QJsonArray profiles;
+    QStringList knownIds;
+    for (const Profile &profile : m_profiles) {
+        knownIds.append(profile.id);
+        QJsonArray array;
+        for (const Item &item : profile.items) {
+            array.append(QJsonObject{{"kind", item.kind},
+                                     {"path", item.path},
+                                     {"title", item.title},
+                                     {"text", item.text},
+                                     {"duration", item.duration},
+                                     {"kenBurns", item.kenBurns},
+                                     {"kenBurnsDirection", item.kenBurnsDirection},
+                                     {"watch", item.fromWatch}});
+        }
+        profiles.append(QJsonObject{{"id", profile.id},
+                                    {"name", profile.name},
+                                    {"items", array},
+                                    {"fadeSeconds", profile.fadeSeconds},
+                                    {"kenBurns", profile.kenBurns},
+                                    {"watchFolder", profile.watchFolder},
+                                    {"watchFolderEnabled", profile.watchFolderEnabled}});
     }
+    // Assignments to profiles that no longer exist are dropped with them.
+    QJsonObject assignments;
+    QMap<QString, QString> kept;
+    for (auto it = m_tvProfiles.begin(); it != m_tvProfiles.end(); ++it) {
+        if (!knownIds.contains(it.value()))
+            continue;
+        assignments.insert(it.key(), it.value());
+        kept.insert(it.key(), it.value());
+    }
+    m_tvProfiles = kept;
     QSaveFile file(appDir() + "/playlist.json");
     file.setDirectWriteFallback(false);
     if (!file.open(QIODevice::WriteOnly))
         return;
-    file.write(QJsonDocument(QJsonObject{{"items", array},
-                                          {"fadeSeconds", m_fadeSeconds},
-                                          {"kenBurns", m_kenBurns},
-                                          {"watchFolder", m_watchFolder},
-                                          {"watchFolderEnabled", m_watchFolderEnabled}})
+    file.write(QJsonDocument(QJsonObject{{"profiles", profiles},
+                                          {"currentProfile", m_currentProfileId},
+                                          {"tvProfiles", assignments}})
                    .toJson(QJsonDocument::Indented));
     file.commit();
 }
 
+void Backend::rebuildProfilesCache() {
+    QVariantList cache;
+    for (const Profile &profile : m_profiles) {
+        cache.append(QVariantMap{{"id", profile.id}, {"name", profile.name}, {"items", profile.items.size()}});
+    }
+    m_profilesCache = cache;
+    emit profilesChanged();
+}
+
+QStringList Backend::profileNames() const {
+    QStringList names;
+    for (const Profile &profile : m_profiles)
+        names.append(profile.name);
+    return names;
+}
+
+QString Backend::currentProfileName() const {
+    const Profile *current = currentProfile();
+    return current ? current->name : QString();
+}
+
+int Backend::currentProfileIndex() const {
+    for (int i = 0; i < m_profiles.size(); ++i) {
+        if (m_profiles.at(i).id == m_currentProfileId)
+            return i;
+    }
+    return 0;
+}
+
+QString Backend::addProfile(const QString &name) {
+    if (m_rendering || m_signage || m_startingSignage)
+        return {};
+    QStringList ids;
+    for (const Profile &profile : m_profiles)
+        ids.append(profile.id);
+    const QString trimmed = name.trimmed();
+    const QString wanted = trimmed.isEmpty() ? tr("Profile %1").arg(ids.size() + 1) : trimmed;
+    Profile profile;
+    profile.id = nextProfileId(ids);
+    profile.name = uniqueProfileName(wanted, {});
+    m_profiles.append(profile);
+    // A new profile is the one being edited: the window goes straight to
+    // it, so the next media picked lands in the profile just created.
+    m_currentProfileId = profile.id;
+    m_watchSeen.clear();
+    m_watchApplied.clear();
+    m_watchSyncPending = false;
+    m_watchState = WatchState::Off;
+    configureWatchWatcher();
+    rebuildProfilesCache();
+    rebuildItemsCache();
+    emit settingsChanged();
+    refreshWatchStatus();
+    emit watchFolderChanged();
+    savePlaylist();
+    if (m_state == State::Idle)
+        refreshStatus();
+    return profile.id;
+}
+
+void Backend::renameProfile(const QString &profileId, const QString &name) {
+    Profile *profile = profileById(profileId);
+    if (!profile || profile->id != profileId)
+        return;
+    const QString trimmed = name.trimmed();
+    if (trimmed.isEmpty() || trimmed == profile->name)
+        return;
+    profile->name = uniqueProfileName(trimmed, profileId);
+    rebuildProfilesCache();
+    savePlaylist();
+}
+
+void Backend::removeProfile(const QString &profileId) {
+    if (m_profiles.size() <= 1 || m_rendering || m_signage || m_startingSignage)
+        return;
+    int index = -1;
+    for (int i = 0; i < m_profiles.size(); ++i) {
+        if (m_profiles.at(i).id == profileId)
+            index = i;
+    }
+    if (index < 0)
+        return;
+    // TVs on the deleted profile move to Default when it stays, otherwise
+    // to the first remaining profile: a TV must always show something.
+    QString fallbackId;
+    for (const Profile &profile : m_profiles) {
+        if (profile.id != profileId && profile.id == QStringLiteral("default"))
+            fallbackId = profile.id;
+    }
+    if (fallbackId.isEmpty()) {
+        for (const Profile &profile : m_profiles) {
+            if (profile.id != profileId) {
+                fallbackId = profile.id;
+                break;
+            }
+        }
+    }
+    const bool wasCurrent = m_currentProfileId == profileId;
+    m_profiles.remove(index);
+    QFile::remove(outputPath(profileId));
+    QFile::remove(cacheDir() + QStringLiteral("/rotated-%1.mp4").arg(profileId));
+    m_positions.remove(profileId);
+    savePositions();
+    for (Tv &tv : m_tvs) {
+        if (tv.profileId == profileId)
+            tv.profileId = fallbackId;
+    }
+    for (auto it = m_tvProfiles.begin(); it != m_tvProfiles.end(); ++it) {
+        if (it.value() == profileId)
+            it.value() = fallbackId;
+    }
+    if (wasCurrent) {
+        m_currentProfileId = fallbackId;
+        m_watchSeen.clear();
+        m_watchApplied.clear();
+        m_watchSyncPending = false;
+        m_watchState = watchFolderEnabled() ? WatchState::Watching : WatchState::Off;
+        configureWatchWatcher();
+    }
+    rebuildProfilesCache();
+    rebuildItemsCache();
+    rebuildTvsCache();
+    emit settingsChanged();
+    refreshWatchStatus();
+    emit watchFolderChanged();
+    savePlaylist();
+    if (m_state == State::Idle)
+        refreshStatus();
+    if (watchFolderEnabled() && !watchFolder().isEmpty() && wasCurrent)
+        m_watchTimer->start(1);
+}
+
+void Backend::setCurrentProfile(const QString &profileId) {
+    if (profileId == m_currentProfileId || m_rendering || m_signage || m_startingSignage)
+        return;
+    Profile *target = profileById(profileId);
+    if (!target || target->id != profileId)
+        return;
+    m_currentProfileId = profileId;
+    // The watch folder belongs to the profile being edited, so switching
+    // re-baselines it the way a fresh load does.
+    m_watchSeen.clear();
+    m_watchApplied.clear();
+    m_watchSyncPending = false;
+    m_watchState = watchFolderEnabled() ? WatchState::Watching : WatchState::Off;
+    configureWatchWatcher();
+    rebuildProfilesCache();
+    rebuildItemsCache();
+    emit settingsChanged();
+    refreshWatchStatus();
+    emit watchFolderChanged();
+    savePlaylist();
+    if (m_state == State::Idle)
+        refreshStatus();
+    if (watchFolderEnabled() && !watchFolder().isEmpty())
+        m_watchTimer->start(1);
+}
+
+void Backend::setCurrentProfileIndex(int index) {
+    if (index >= 0 && index < m_profiles.size())
+        setCurrentProfile(m_profiles.at(index).id);
+}
+
+void Backend::setTvProfile(int tvIndex, const QString &profileId) {
+    if (tvIndex < 0 || tvIndex >= m_tvs.size())
+        return;
+    Profile *target = profileById(profileId);
+    if (!target || target->id != profileId)
+        return;
+    m_tvs[tvIndex].profileId = profileId;
+    if (!m_tvs.at(tvIndex).descriptionUrl.isEmpty())
+        m_tvProfiles.insert(m_tvs.at(tvIndex).descriptionUrl, profileId);
+    rebuildTvsCache();
+    savePlaylist();
+}
+
 void Backend::rebuildItemsCache() {
     QVariantList cache;
-    for (const Item &item : m_items) {
+    for (const Item &item : currentItems()) {
         QString title = item.title;
         if (item.kind == "text") {
             if (title.isEmpty())
@@ -433,10 +888,14 @@ void Backend::rebuildItemsCache() {
 void Backend::rebuildTvsCache() {
     QVariantList cache;
     for (const Tv &tv : m_tvs) {
+        const QString profileId = resolvedProfileId(tv);
+        const Profile *profile = profileById(profileId);
         cache.append(QVariantMap{{"name", tv.name},
                                  {"model", tv.model},
                                  {"descriptionUrl", tv.descriptionUrl},
-                                 {"chosen", tv.chosen}});
+                                 {"chosen", tv.chosen},
+                                 {"profileId", profileId},
+                                 {"profileName", profile ? profile->name : profileId}});
     }
     m_tvsCache = cache;
     emit tvsChanged();
@@ -515,7 +974,7 @@ void Backend::addMediaUrls(const QList<QUrl> &urls) {
         item.kind = kind;
         item.path = path;
         item.duration = kind == "image" ? 8 : 0;
-        m_items.append(item);
+        currentItems().append(item);
         ++added;
     }
     if (added == 0) {
@@ -523,7 +982,7 @@ void Backend::addMediaUrls(const QList<QUrl> &urls) {
             setState(State::Error, -10);
         return;
     }
-    m_dirty = true;
+    markCurrentDirty();
     rebuildItemsCache();
     savePlaylist();
     if (m_state == State::Error || m_state == State::Idle)
@@ -538,8 +997,8 @@ void Backend::addTextSlide(const QString &title, const QString &text, int durati
     item.title = title.trimmed();
     item.text = text.trimmed();
     item.duration = qBound(2, duration, 600);
-    m_items.append(item);
-    m_dirty = true;
+    currentItems().append(item);
+    markCurrentDirty();
     rebuildItemsCache();
     savePlaylist();
     if (m_state == State::Error || m_state == State::Idle)
@@ -547,10 +1006,10 @@ void Backend::addTextSlide(const QString &title, const QString &text, int durati
 }
 
 void Backend::removeItem(int index) {
-    if (index < 0 || index >= m_items.size())
+    if (index < 0 || index >= currentItems().size())
         return;
-    m_items.remove(index);
-    m_dirty = true;
+    currentItems().remove(index);
+    markCurrentDirty();
     rebuildItemsCache();
     savePlaylist();
     if (m_state == State::Idle)
@@ -559,54 +1018,54 @@ void Backend::removeItem(int index) {
 
 void Backend::moveItem(int index, int delta) {
     const int target = index + delta;
-    if (index < 0 || index >= m_items.size() || target < 0 || target >= m_items.size())
+    if (index < 0 || index >= currentItems().size() || target < 0 || target >= currentItems().size())
         return;
-    m_items.swapItemsAt(index, target);
-    m_dirty = true;
+    currentItems().swapItemsAt(index, target);
+    markCurrentDirty();
     rebuildItemsCache();
     savePlaylist();
 }
 
 void Backend::setItemDuration(int index, int seconds) {
-    if (index < 0 || index >= m_items.size())
+    if (index < 0 || index >= currentItems().size())
         return;
-    Item &item = m_items[index];
+    Item &item = currentItems()[index];
     item.duration = item.kind == "video" ? qMax(0, seconds) : qBound(2, seconds, 600);
-    m_dirty = true;
+    markCurrentDirty();
     rebuildItemsCache();
     savePlaylist();
 }
 
 void Backend::setItemKenBurns(int index, bool enabled) {
-    if (index < 0 || index >= m_items.size() || m_items.at(index).kind != "image")
+    if (index < 0 || index >= currentItems().size() || currentItems().at(index).kind != "image")
         return;
-    Item &item = m_items[index];
+    Item &item = currentItems()[index];
     if (item.kenBurns == enabled)
         return;
     item.kenBurns = enabled;
-    m_dirty = true;
+    markCurrentDirty();
     rebuildItemsCache();
     savePlaylist();
 }
 
 void Backend::setItemKenBurnsDirection(int index, const QString &direction) {
-    if (index < 0 || index >= m_items.size() || m_items.at(index).kind != "image")
+    if (index < 0 || index >= currentItems().size() || currentItems().at(index).kind != "image")
         return;
-    Item &item = m_items[index];
+    Item &item = currentItems()[index];
     const QString normalized = normalizedKenBurnsDirection(direction);
     if (item.kenBurnsDirection == normalized)
         return;
     item.kenBurnsDirection = normalized;
-    m_dirty = true;
+    markCurrentDirty();
     rebuildItemsCache();
     savePlaylist();
 }
 
 void Backend::cycleItemKenBurnsDirection(int index) {
-    if (index < 0 || index >= m_items.size() || m_items.at(index).kind != "image")
+    if (index < 0 || index >= currentItems().size() || currentItems().at(index).kind != "image")
         return;
     static const QStringList directions{"in", "out", "left", "right"};
-    const int current = directions.indexOf(normalizedKenBurnsDirection(m_items.at(index).kenBurnsDirection));
+    const int current = directions.indexOf(normalizedKenBurnsDirection(currentItems().at(index).kenBurnsDirection));
     setItemKenBurnsDirection(index, directions.value((current + 1) % directions.size()));
 }
 // --- watch folder -----------------------------------------------------------------
@@ -624,35 +1083,35 @@ void Backend::setWatchFolder(const QString &path) {
     bool demoted = false;
     if (cleaned.isEmpty()) {
         // Clearing the folder adopts its items as a plain manual playlist.
-        for (Item &item : m_items) {
+        for (Item &item : currentItems()) {
             if (item.fromWatch) {
                 item.fromWatch = false;
                 demoted = true;
             }
         }
     }
-    const bool changed = cleaned != m_watchFolder;
-    m_watchFolder = cleaned;
-    m_watchFolderEnabled = !cleaned.isEmpty();
+    const bool changed = cleaned != watchFolder();
+    currentProfile()->watchFolder = cleaned;
+    currentProfile()->watchFolderEnabled = !cleaned.isEmpty();
     if (changed) {
         m_watchSeen.clear();
         m_watchApplied.clear();
     }
-    m_watchState = m_watchFolderEnabled ? WatchState::Watching : WatchState::Off;
+    m_watchState = watchFolderEnabled() ? WatchState::Watching : WatchState::Off;
     configureWatchWatcher();
     if (demoted)
         rebuildItemsCache();
     savePlaylist();
     refreshWatchStatus();
-    if (m_watchFolderEnabled)
+    if (watchFolderEnabled())
         m_watchTimer->start(1);
 }
 
 void Backend::setWatchFolderEnabled(bool enabled) {
-    const bool wanted = enabled && !m_watchFolder.isEmpty();
-    if (wanted == m_watchFolderEnabled)
+    const bool wanted = enabled && !watchFolder().isEmpty();
+    if (wanted == watchFolderEnabled())
         return;
-    m_watchFolderEnabled = wanted;
+    currentProfile()->watchFolderEnabled = wanted;
     m_watchState = wanted ? WatchState::Watching : WatchState::Off;
     if (wanted) {
         configureWatchWatcher();
@@ -671,16 +1130,16 @@ void Backend::setWatchFolderEnabled(bool enabled) {
 void Backend::refreshWatchStatus() {
     QString text;
     bool problem = false;
-    if (!m_watchFolder.isEmpty()) {
-        if (!m_watchFolderEnabled) {
-            text = tr("Watch folder is off: %1").arg(m_watchFolder);
+    if (!watchFolder().isEmpty()) {
+        if (!watchFolderEnabled()) {
+            text = tr("Watch folder is off: %1").arg(watchFolder());
         } else if (m_watchState == WatchState::Empty) {
-            text = tr("Watch folder is empty: %1").arg(m_watchFolder);
+            text = tr("Watch folder is empty: %1").arg(watchFolder());
         } else if (m_watchState == WatchState::Unavailable) {
-            text = tr("Watch folder is unavailable: %1").arg(m_watchFolder);
+            text = tr("Watch folder is unavailable: %1").arg(watchFolder());
             problem = true;
         } else {
-            text = tr("Watching %1").arg(m_watchFolder);
+            text = tr("Watching %1").arg(watchFolder());
         }
     }
     // One signal for the folder, its switch, and this line: QML binds all.
@@ -694,15 +1153,15 @@ void Backend::refreshWatchStatus() {
 void Backend::configureWatchWatcher() {
     if (!m_watchWatcher->directories().isEmpty())
         m_watchWatcher->removePaths(m_watchWatcher->directories());
-    if (m_watchFolderEnabled && QFileInfo(m_watchFolder).isDir())
-        m_watchWatcher->addPath(m_watchFolder);
+    if (watchFolderEnabled() && QFileInfo(watchFolder()).isDir())
+        m_watchWatcher->addPath(watchFolder());
 }
 
 void Backend::schedulePendingWatchSync() {
     if (!m_watchSyncPending)
         return;
     m_watchSyncPending = false;
-    if (m_watchFolderEnabled && !m_watchFolder.isEmpty())
+    if (watchFolderEnabled() && !watchFolder().isEmpty())
         m_watchTimer->start(1);
 }
 
@@ -719,7 +1178,7 @@ void Backend::maybeAutoRefresh(bool changed) {
 }
 
 void Backend::syncWatchFolder() {
-    if (!m_watchFolderEnabled || m_watchFolder.isEmpty())
+    if (!watchFolderEnabled() || watchFolder().isEmpty())
         return;
     if (m_rendering || m_startingSignage) {
         // Mutating the playlist mid-render would move the indices its jobs
@@ -727,7 +1186,7 @@ void Backend::syncWatchFolder() {
         m_watchSyncPending = true;
         return;
     }
-    const QFileInfo folderInfo(m_watchFolder);
+    const QFileInfo folderInfo(watchFolder());
     if (!folderInfo.exists() || !folderInfo.isDir() || !folderInfo.isReadable()) {
         // Reported, and nothing else happens: the playlist and whatever is
         // on the TVs stay exactly as they are. The watcher has lost a
@@ -738,11 +1197,11 @@ void Backend::syncWatchFolder() {
         m_watchTimer->start(5000);
         return;
     }
-    if (!m_watchWatcher->directories().contains(m_watchFolder))
-        m_watchWatcher->addPath(m_watchFolder);
+    if (!m_watchWatcher->directories().contains(watchFolder()))
+        m_watchWatcher->addPath(watchFolder());
     QStringList present;
     for (const QFileInfo &info :
-         QDir(m_watchFolder).entryInfoList(QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot, QDir::Name))
+         QDir(watchFolder()).entryInfoList(QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot, QDir::Name))
         present.append(info.absoluteFilePath());
     QMap<QString, QString> signatures;
     for (const QString &path : supportedWatchPaths(present)) {
@@ -761,13 +1220,13 @@ void Backend::syncWatchFolder() {
     }
 
     QVector<WatchRef> current;
-    for (const Item &item : m_items) {
+    for (const Item &item : currentItems()) {
         if (item.kind != "text")
             current.append(WatchRef{item.path, item.fromWatch});
     }
     const WatchPlan plan = watchPlan(current, signatures.keys());
     bool contentChanged = false;
-    for (const Item &item : m_items) {
+    for (const Item &item : currentItems()) {
         if (!item.fromWatch)
             continue;
         const QString cleaned = cleanWatchPath(item.path);
@@ -777,14 +1236,14 @@ void Backend::syncWatchFolder() {
     }
     bool structural = false;
     bool listChanged = false;
-    for (int i = m_items.size() - 1; i >= 0; --i) {
-        if (m_items.at(i).fromWatch && plan.removePaths.contains(cleanWatchPath(m_items.at(i).path))) {
-            m_items.remove(i);
+    for (int i = currentItems().size() - 1; i >= 0; --i) {
+        if (currentItems().at(i).fromWatch && plan.removePaths.contains(cleanWatchPath(currentItems().at(i).path))) {
+            currentItems().remove(i);
             structural = true;
             listChanged = true;
         }
     }
-    for (Item &item : m_items) {
+    for (Item &item : currentItems()) {
         if (item.kind != "text" && !item.fromWatch && plan.adoptPaths.contains(cleanWatchPath(item.path))) {
             // Adopting a file already in the playlist changes who owns it,
             // not what is on it: save that, but no re-render for it alone.
@@ -798,7 +1257,7 @@ void Backend::syncWatchFolder() {
         item.path = path;
         item.duration = item.kind == "image" ? 8 : 0;
         item.fromWatch = true;
-        m_items.append(item);
+        currentItems().append(item);
         structural = true;
         listChanged = true;
     }
@@ -808,35 +1267,56 @@ void Backend::syncWatchFolder() {
         savePlaylist();
     }
     if (listChanged || contentChanged)
-        m_dirty = true;
+        markCurrentDirty();
     maybeAutoRefresh(listChanged || contentChanged);
 }
 
 void Backend::loadPositions() {
-    m_hasSaved = false;
-    m_savedSec = 0;
-    m_savedDuration = 0;
-    m_savedSize = 0;
-    m_savedMtime = 0;
+    m_positions.clear();
     QFile file(appDir() + "/positions.json");
     if (!file.open(QIODevice::ReadOnly))
         return;
     const QJsonObject root = QJsonDocument::fromJson(file.readAll()).object();
     if (root.isEmpty())
         return;
-    m_savedSec = root.value("sec").toDouble();
-    m_savedDuration = root.value("duration").toDouble();
-    m_savedSize = root.value("size").toVariant().toLongLong();
-    m_savedMtime = root.value("mtime").toVariant().toLongLong();
-    m_hasSaved = m_savedSec > 0;
+    auto parsePosition = [](const QJsonObject &object) {
+        SavedPosition position;
+        position.sec = object.value("sec").toDouble();
+        position.duration = object.value("duration").toDouble();
+        position.size = object.value("size").toVariant().toLongLong();
+        position.mtime = object.value("mtime").toVariant().toLongLong();
+        position.has = position.sec > 0;
+        return position;
+    };
+    const QJsonObject profiles = root.value("profiles").toObject();
+    if (!profiles.isEmpty()) {
+        for (auto it = profiles.begin(); it != profiles.end(); ++it)
+            m_positions.insert(it.key(), parsePosition(it.value().toObject()));
+        return;
+    }
+    // Migration: the one global position saved before profiles existed
+    // belonged to the only loop there was, which is now Default's.
+    if (root.contains("sec")) {
+        const Profile *fallback = profileById(QStringLiteral("default"));
+        const QString target =
+            fallback && fallback->id == QStringLiteral("default") ? fallback->id : currentProfileId();
+        m_positions.insert(target, parsePosition(root));
+    }
 }
 
 void Backend::savePositions() {
     QDir().mkpath(appDir());
-    const QJsonObject root{{"sec", qRound(m_savedSec * 1000) / 1000.0},
-                           {"duration", qRound(m_savedDuration * 1000) / 1000.0},
-                           {"size", m_savedSize},
-                           {"mtime", m_savedMtime}};
+    QJsonObject profiles;
+    for (auto it = m_positions.begin(); it != m_positions.end(); ++it) {
+        if (!it.value().has)
+            continue;
+        profiles.insert(it.key(),
+                        QJsonObject{{"sec", qRound(it.value().sec * 1000) / 1000.0},
+                                    {"duration", qRound(it.value().duration * 1000) / 1000.0},
+                                    {"size", it.value().size},
+                                    {"mtime", it.value().mtime}});
+    }
+    const QJsonObject root{{"profiles", profiles}};
     QSaveFile file(appDir() + "/positions.json");
     file.setDirectWriteFallback(false);
     if (!file.open(QIODevice::WriteOnly))
@@ -845,19 +1325,32 @@ void Backend::savePositions() {
     file.commit();
 }
 
-double Backend::savedResumeSec() {
-    if (!m_hasSaved)
+double Backend::resumePositionFor(const QString &profileId) const {
+    const auto it = m_positions.constFind(profileId.isEmpty() ? currentProfileId() : profileId);
+    return it != m_positions.constEnd() && it->has ? it->sec : 0;
+}
+
+double Backend::resumePosition() const {
+    return resumePositionFor(currentProfileId());
+}
+
+double Backend::savedResumeSec(const QString &profileId) {
+    const QString id = profileId.isEmpty() ? currentProfileId() : profileId;
+    SavedPosition &position = m_positions[id];
+    if (!position.has)
         return 0;
     // A re-rendered loop is a different video at the same URL; a position
     // saved against the old file would resume into the wrong content.
-    const QFileInfo output(outputPath());
-    if (m_savedSize != output.size() || m_savedMtime != output.lastModified().toSecsSinceEpoch()) {
-        m_hasSaved = false;
-        m_savedSec = 0;
+    // Invalidation is per profile: re-rendering one loop forgets only its
+    // own position, never the other profiles'.
+    const QFileInfo output(outputPath(id));
+    if (position.size != output.size() || position.mtime != output.lastModified().toSecsSinceEpoch()) {
+        position.has = false;
+        position.sec = 0;
         savePositions();
         return 0;
     }
-    return m_savedSec > 3 ? m_savedSec : 0;
+    return position.sec > 3 ? position.sec : 0;
 }
 
 void Backend::setTvChosen(int index, bool chosen) {
@@ -868,7 +1361,14 @@ void Backend::setTvChosen(int index, bool chosen) {
 }
 
 void Backend::setTvDescriptionUrl(const QString &url) {
-    m_tvs = {Tv{{}, {}, url, {}, true}};
+    m_tvs.clear();
+    addTvDescriptionUrl(url);
+}
+
+void Backend::addTvDescriptionUrl(const QString &url) {
+    Tv tv{{}, {}, url, {}, true, {}};
+    tv.profileId = resolvedProfileId(tv);
+    m_tvs.append(tv);
     rebuildTvsCache();
 }
 
@@ -1380,6 +1880,7 @@ void Backend::finishScan() {
     m_scanInFlight = 0;
     m_scanQueue.clear();
     m_tvs = m_scanResults;
+    applyTvProfileAssignments();
     rebuildTvsCache();
     emit scanningChanged();
     if (!m_signage && !m_rendering)
@@ -1414,7 +1915,7 @@ void Backend::probeHosts() {
                         known = known || tv.descriptionUrl == descUrl;
                     if (!known)
                         m_scanResults.append(Tv{name, model, descUrl,
-                                                QUrl(descUrl).resolved(QUrl(control)).toString(), true});
+                                                QUrl(descUrl).resolved(QUrl(control)).toString(), true, {}});
                 }
             }
             if (m_scanning) {
@@ -1432,33 +1933,73 @@ void Backend::probeHosts() {
 // --- rendering ----------------------------------------------------------------------
 
 void Backend::render() {
+    queueRender({currentProfileId()});
+}
+
+void Backend::renderAll() {
+    QStringList ids;
+    for (const Profile &profile : m_profiles) {
+        if (!profile.items.isEmpty())
+            ids.append(profile.id);
+    }
+    queueRender(ids);
+}
+
+bool Backend::queueRender(const QStringList &profileIds) {
     if (m_rendering)
-        return;
-    if (m_items.isEmpty()) {
+        return false;
+    QStringList ids;
+    for (const QString &id : profileIds) {
+        Profile *profile = profileById(id);
+        if (profile && profile->id == id && !ids.contains(id))
+            ids.append(id);
+    }
+    if (ids.isEmpty()) {
         setState(State::Error, -5);
         emit renderFinished(false);
-        return;
+        return false;
     }
-    for (const Item &item : m_items) {
-        if (item.kind != "text" && !QFileInfo::exists(item.path)) {
-            setState(State::Error, -8, QFileInfo(item.path).fileName());
+    for (const QString &id : ids) {
+        const Profile *profile = profileById(id);
+        if (profile->items.isEmpty()) {
+            setState(State::Error, -5);
             emit renderFinished(false);
-            return;
+            return false;
+        }
+        for (const Item &item : profile->items) {
+            if (item.kind != "text" && !QFileInfo::exists(item.path)) {
+                setState(State::Error, -8, QFileInfo(item.path).fileName());
+                emit renderFinished(false);
+                return false;
+            }
         }
     }
-    const bool hasText = std::any_of(m_items.begin(), m_items.end(),
-                                     [](const Item &item) { return item.kind == "text"; });
+    bool hasText = false;
+    for (const QString &id : ids) {
+        for (const Item &item : profileById(id)->items)
+            hasText = hasText || item.kind == "text";
+    }
     if (hasText && (fontFile(true).isEmpty() || fontFile(false).isEmpty())) {
         setState(State::Error, -6);
         emit renderFinished(false);
-        return;
+        return false;
     }
     if (QStandardPaths::findExecutable("ffmpeg").isEmpty()
         || QStandardPaths::findExecutable("ffprobe").isEmpty()) {
         setState(State::Error, -4);
         emit renderFinished(false);
-        return;
+        return false;
     }
+    m_renderQueue = ids;
+    startNextProfileRender();
+    return true;
+}
+
+void Backend::startNextProfileRender() {
+    if (m_renderQueue.isEmpty())
+        return;
+    m_renderProfileId = m_renderQueue.takeFirst();
+    Profile *profile = profileById(m_renderProfileId);
     QDir().mkpath(cacheDir());
     for (const QFileInfo &old : QDir(cacheDir()).entryInfoList({"seg-*.mp4"}))
         QFile::remove(old.absoluteFilePath());
@@ -1469,9 +2010,9 @@ void Backend::render() {
     m_renderProgress = 0;
     emit renderProgressChanged();
     m_ffmpegLog.clear();
-    for (int i = 0; i < m_items.size(); ++i) {
-        if (m_items.at(i).kind == "video")
-            m_jobs.append(Job{probeArgs(m_items.at(i).path), i, 0});
+    for (int i = 0; i < profile->items.size(); ++i) {
+        if (profile->items.at(i).kind == "video")
+            m_jobs.append(Job{probeArgs(profile->items.at(i).path), i, 0});
     }
     m_rendering = true;
     emit renderingChanged();
@@ -1484,6 +2025,9 @@ void Backend::render() {
 }
 
 void Backend::buildSegments() {
+    Profile *profile = profileById(m_renderProfileId);
+    if (!profile || profile->id != m_renderProfileId)
+        return;
     m_segmentsBuilt = true;
     m_jobs.clear();
     m_jobIndex = 0;
@@ -1491,8 +2035,8 @@ void Backend::buildSegments() {
     const int h = m_resolutionHeight >= 1080 ? 1080 : 720;
     QStringList segments;
     QVector<double> durations;
-    for (int i = 0; i < m_items.size(); ++i) {
-        const Item &item = m_items.at(i);
+    for (int i = 0; i < profile->items.size(); ++i) {
+        const Item &item = profile->items.at(i);
         const QString segment = cacheDir() + QStringLiteral("/seg-%1.mp4").arg(i);
         segments.append(segment);
         double effective = 0;
@@ -1500,7 +2044,7 @@ void Backend::buildSegments() {
         if (item.kind == "image") {
             effective = item.duration;
             args = imageSegmentArgs(item.path, segment, item.duration, w, h,
-                                    m_kenBurns && item.kenBurns, item.kenBurnsDirection);
+                                    profile->kenBurns && item.kenBurns, item.kenBurnsDirection);
         } else if (item.kind == "video") {
             const double cap = item.duration;
             const double probed = item.probed > 0 ? item.probed : cap;
@@ -1526,14 +2070,15 @@ void Backend::buildSegments() {
         m_plannedTotal += effective;
         m_jobs.append(Job{args, i, effective});
     }
-    const QString tmpOut = outputPath() + ".tmp.mp4";
-    if (effectiveFadeSeconds(durations, m_fadeSeconds) > 0) {
+    const QString tmpOut = outputPath(m_renderProfileId) + ".tmp.mp4";
+    if (effectiveFadeSeconds(durations, profile->fadeSeconds) > 0) {
         // Fading re-encodes the joined loop instead of copying it, which is
         // the slow step; giving it the loop's own duration as its span keeps
         // the progress bar moving through it rather than sitting at 100%.
-        const double loopDuration = plannedLoopDuration(durations, m_fadeSeconds);
+        const double loopDuration = plannedLoopDuration(durations, profile->fadeSeconds);
         m_plannedTotal += loopDuration;
-        m_jobs.append(Job{xfadeJoinArgs(segments, durations, m_fadeSeconds, tmpOut, w, h), -1, loopDuration});
+        m_jobs.append(Job{xfadeJoinArgs(segments, durations, profile->fadeSeconds, tmpOut, w, h), -1,
+                          loopDuration});
         return;
     }
     const QString listFile = cacheDir() + "/concat.txt";
@@ -1569,7 +2114,12 @@ void Backend::handleJobFinished(int exitCode, QProcess::ExitStatus exitStatus) {
     const Job job = m_jobs.value(m_jobIndex);
     if (!m_segmentsBuilt && job.itemIndex >= 0) {
         const QString output = QString::fromUtf8(m_process->readAllStandardOutput());
-        Item &item = m_items[job.itemIndex];
+        Profile *profile = profileById(m_renderProfileId);
+        if (!profile || job.itemIndex >= profile->items.size()) {
+            finishRender(false);
+            return;
+        }
+        Item &item = profile->items[job.itemIndex];
         item.hasAudio = output.contains("codec_type=audio");
         static const QRegularExpression durationPattern(R"(duration=([\d.]+))");
         const auto match = durationPattern.match(output);
@@ -1596,27 +2146,56 @@ void Backend::handleJobFinished(int exitCode, QProcess::ExitStatus exitStatus) {
 void Backend::finishRender(bool ok) {
     if (m_process->state() != QProcess::NotRunning)
         m_process->kill();
-    m_rendering = false;
-    emit renderingChanged();
+    const QString finishedProfileId = m_renderProfileId;
     if (ok) {
-        const QString tmpOut = outputPath() + ".tmp.mp4";
-        QFile::remove(outputPath());
-        QFile::rename(tmpOut, outputPath());
-        m_dirty = false;
+        const QString destination = outputPath(finishedProfileId);
+        const QString tmpOut = destination + ".tmp.mp4";
+        QFile::remove(destination);
+        QFile::rename(tmpOut, destination);
+        if (Profile *profile = profileById(finishedProfileId))
+            profile->dirty = false;
+        // A fresh render is a different video at the same URL, so the
+        // position saved against the old file no longer applies to it.
+        SavedPosition &saved = m_positions[finishedProfileId];
+        if (saved.has) {
+            saved.has = false;
+            saved.sec = 0;
+            savePositions();
+        }
+        m_renderProfileId.clear();
+        if (!m_renderQueue.isEmpty()) {
+            // The next profile renders on the same progress bar; nobody
+            // waiting on renderFinished hears about this one yet.
+            startNextProfileRender();
+            return;
+        }
+        m_rendering = false;
+        emit renderingChanged();
         m_renderProgress = 1;
         emit renderProgressChanged();
         setState(State::Rendered);
     } else {
+        m_renderQueue.clear();
+        m_renderProfileId.clear();
+        m_rendering = false;
+        emit renderingChanged();
+        const bool signageWasPending = m_signageAfterRender;
         m_signageAfterRender = false;
         m_watchRefreshAfterRender = false;
         setState(State::Error, -11);
+        refreshPreview();
+        emit renderFinished(false);
+        if (signageWasPending)
+            emit signageFinished(false);
+        schedulePendingWatchSync();
+        return;
     }
     refreshPreview();
-    emit renderFinished(ok);
-    if (ok && m_signageAfterRender) {
+    emit renderFinished(true);
+    if (m_signageAfterRender) {
         m_signageAfterRender = false;
         beginSignage();
-    } else if (ok && m_watchRefreshAfterRender) {
+    } else if (m_watchRefreshAfterRender) {
         // The autonomous refresh: the new loop goes to the TVs that are
         // already showing the old one, with no Stop in between to stare at.
         m_watchRefreshAfterRender = false;
@@ -1631,19 +2210,34 @@ void Backend::finishRender(bool ok) {
 void Backend::startSignage() {
     if (m_signage || m_startingSignage || m_rendering)
         return;
-    if (m_items.isEmpty()) {
-        setState(State::Error, -5);
-        emit signageFinished(false);
-        return;
-    }
     if (chosenCount() == 0) {
         setState(State::Error, -7);
         emit signageFinished(false);
         return;
     }
-    if (m_dirty || !QFileInfo::exists(outputPath())) {
+    // Signage is per profile now: every profile a chosen TV points at
+    // needs items, and every stale one renders first — in queue order,
+    // so the TVs come up together with their own loops.
+    const QStringList needed = neededProfileIds();
+    for (const QString &id : needed) {
+        if (profileById(id)->items.isEmpty()) {
+            setState(State::Error, -5);
+            emit signageFinished(false);
+            return;
+        }
+    }
+    QStringList stale;
+    for (const QString &id : needed) {
+        const Profile *profile = profileById(id);
+        if (profile->dirty || !QFileInfo::exists(outputPath(id)))
+            stale.append(id);
+    }
+    if (!stale.isEmpty()) {
         m_signageAfterRender = true;
-        render();
+        if (!queueRender(stale)) {
+            m_signageAfterRender = false;
+            emit signageFinished(false);
+        }
         return;
     }
     beginSignage();
@@ -1651,59 +2245,127 @@ void Backend::startSignage() {
 
 void Backend::beginSignage() {
     m_startingSignage = true;
-    // Samsung's player refuses Seek (error 701 in every state), so a resume
-    // is served, not sought: the loop file is rotated to start at the saved
-    // position and played from its top, which is that position.
-    const double resume = savedResumeSec();
-    if (resume <= 3) {
-        startServing(outputPath(), 0);
+    m_lastCastError = 0;
+    const QStringList needed = neededProfileIds();
+    if (needed.isEmpty()) {
+        m_startingSignage = false;
+        setState(State::Error, -7);
+        emit signageFinished(false);
         return;
     }
-    QDir().mkpath(cacheDir());
-    const QString rotated = cacheDir() + "/rotated.mp4";
-    auto *process = new QProcess(this);
-    connect(process, &QProcess::finished, this, [this, process, rotated, resume](int code, QProcess::ExitStatus status) {
-        process->deleteLater();
-        if (code == 0 && status == QProcess::NormalExit && QFileInfo::exists(rotated))
-            startServing(rotated, resume);
-        else
-            startServing(outputPath(), 0);
-    });
-    process->setProgram(QStandardPaths::findExecutable("ffmpeg"));
-    process->setArguments(rotationArgs(outputPath(), rotated, resume));
-    process->start();
-    if (!process->waitForStarted(5000)) {
-        process->disconnect();
-        delete process;
-        startServing(outputPath(), 0);
+    m_signageOffsets.clear();
+    m_signageInners.clear();
+    // Routes for profiles nobody needs anymore come off the server; the
+    // needed ones are overwritten by serveFile() below. Sessions already
+    // streaming keep their files, so a watch-folder refresh never cuts
+    // a playing TV off before its recast.
+    for (const Profile &profile : m_profiles) {
+        if (!needed.contains(profile.id))
+            m_server->removeRoute(routeForProfile(profile.id));
     }
-}
-
-void Backend::startServing(const QString &filePath, double offsetSec) {
-    if (!m_server->start(filePath, lanIpv4())) {
+    auto failServing = [this] {
         m_startingSignage = false;
         m_signage = false;
         emit signageChanged();
         setState(State::Error, 0);
         emit signageFinished(false);
         schedulePendingWatchSync();
+    };
+    // Samsung's player refuses Seek (error 701 in every state), so a
+    // resume is served, not sought: each profile's loop file is rotated
+    // to start at its own saved position and played from its top, which
+    // is that position. Profiles without a resume serve their loop as
+    // rendered. Rotation runs per profile in parallel; casting starts
+    // only when every needed profile has a route on the server.
+    auto pending = std::make_shared<int>(0);
+    for (const QString &id : needed) {
+        const double resume = savedResumeSec(id);
+        m_signageOffsets.insert(id, resume > 3 ? resume : 0);
+        const QString route = routeForProfile(id);
+        const QString file = outputPath(id);
+        if (resume <= 3) {
+            if (!m_server->serveFile(route, file, lanIpv4())) {
+                failServing();
+                return;
+            }
+            continue;
+        }
+        ++*pending;
+        QDir().mkpath(cacheDir());
+        const QString rotated = cacheDir() + QStringLiteral("/rotated-%1.mp4").arg(id);
+        auto *process = new QProcess(this);
+        connect(process, &QProcess::finished, this,
+                [this, process, rotated, id, route, file, pending, needed, failServing](int code,
+                                                                                         QProcess::ExitStatus status) {
+                    process->deleteLater();
+                    if (!m_startingSignage)
+                        return;
+                    const QString served =
+                        code == 0 && status == QProcess::NormalExit && QFileInfo::exists(rotated) ? rotated : file;
+                    if (!m_server->serveFile(route, served, lanIpv4())) {
+                        failServing();
+                        return;
+                    }
+                    if (--*pending == 0)
+                        startCasting(needed);
+                });
+        process->setProgram(QStandardPaths::findExecutable("ffmpeg"));
+        process->setArguments(rotationArgs(file, rotated, resume));
+        process->start();
+        if (!process->waitForStarted(5000)) {
+            process->disconnect();
+            delete process;
+            if (!m_server->serveFile(route, file, lanIpv4())) {
+                failServing();
+                return;
+            }
+            if (--*pending == 0)
+                startCasting(needed);
+        }
+    }
+    if (*pending == 0)
+        startCasting(needed);
+}
+
+void Backend::startCasting(const QStringList &profileIds) {
+    if (!m_startingSignage)
+        return;
+    QStringList urls;
+    for (const QString &id : profileIds)
+        urls.append(profileServerUrl(id));
+    if (profileIds.isEmpty() || urls.contains(QString())) {
+        m_startingSignage = false;
+        m_signage = false;
+        emit signageChanged();
+        m_server->stop();
+        m_serverUrl.clear();
+        emit serverChanged();
+        setState(State::Error, 0);
+        emit signageFinished(false);
+        schedulePendingWatchSync();
         return;
     }
-    m_signageOffset = offsetSec;
-    m_serverUrl = m_server->url();
+    m_serverUrl = urls.join(QStringLiteral(", "));
     emit serverChanged();
     setState(State::Working);
-    probeMime(QUrl(m_serverUrl), [this](const QString &mime, const QString &features) {
-        const QUrl url(m_serverUrl);
-        m_signageInner = setUriInner(url, didlMetadata("Loop", url, mime, features));
-        m_startQueue.clear();
-        for (int i = 0; i < m_tvs.size(); ++i) {
-            if (m_tvs.at(i).chosen)
-                m_startQueue.append(i);
-        }
-        m_startedCount = 0;
-        startNextTv();
-    });
+    auto pending = std::make_shared<int>(profileIds.size());
+    for (const QString &id : profileIds) {
+        const QUrl url(m_server->urlForRoute(routeForProfile(id)));
+        probeMime(url, [this, id, url, pending](const QString &mime, const QString &features) {
+            if (!m_startingSignage)
+                return;
+            m_signageInners.insert(id, setUriInner(url, didlMetadata("Loop", url, mime, features)));
+            if (--*pending == 0) {
+                m_startQueue.clear();
+                for (int i = 0; i < m_tvs.size(); ++i) {
+                    if (m_tvs.at(i).chosen)
+                        m_startQueue.append(i);
+                }
+                m_startedCount = 0;
+                startNextTv();
+            }
+        });
+    }
 }
 
 void Backend::startNextTv() {
@@ -1749,9 +2411,15 @@ void Backend::startNextTv() {
 
 void Backend::castToTv(int tvIndex) {
     const QString controlUrl = m_tvs.value(tvIndex).controlUrl;
-    setAndPlay(controlUrl, [this, tvIndex, controlUrl](bool ok, int errorCode) {
+    const QString profileId = resolvedProfileId(m_tvs.value(tvIndex));
+    const QString inner = m_signageInners.value(profileId);
+    if (inner.isEmpty()) {
+        startNextTv();
+        return;
+    }
+    setAndPlay(controlUrl, inner, [this, tvIndex, controlUrl, profileId](bool ok, int errorCode) {
         if (ok) {
-            m_active.append(ActiveTv{tvIndex, controlUrl, 0});
+            m_active.append(ActiveTv{tvIndex, controlUrl, profileId, 0});
             ++m_startedCount;
         } else if (errorCode != 0) {
             m_lastCastError = errorCode;
@@ -1760,8 +2428,9 @@ void Backend::castToTv(int tvIndex) {
     });
 }
 
-void Backend::setAndPlay(const QString &controlUrl, const std::function<void(bool, int)> &done) {
-    soapCall(controlUrl, "SetAVTransportURI", m_signageInner,
+void Backend::setAndPlay(const QString &controlUrl, const QString &signageInner,
+                         const std::function<void(bool, int)> &done) {
+    soapCall(controlUrl, "SetAVTransportURI", signageInner,
              [this, controlUrl, done](bool ok, const QByteArray &body, int) {
                  if (!ok) {
                      done(false, upnpErrorCode(body));
@@ -1800,22 +2469,25 @@ void Backend::pollSignage() {
                          // reboot, or a restart resumes here instead of at
                          // the top of the loop.
                          soapCall(tv.controlUrl, "GetPositionInfo", "<InstanceID>0</InstanceID>",
-                                  [this, finishOne](bool posOk, const QByteArray &posBody, int) {
+                                  [this, tv, finishOne](bool posOk, const QByteArray &posBody, int) {
                                       if (posOk) {
-                                          // Positions are saved against the rendered loop's
-                                          // timeline, whatever file is being served this
-                                          // session (a rotated resume starts at the offset).
+                                          // Positions are saved against each profile's own
+                                          // rendered timeline, whatever file is being served
+                                          // this session (a rotated resume starts at that
+                                          // profile's offset).
                                           const double rotatedSec = relTimeToSeconds(tagText(posBody, "RelTime"));
                                           const double duration = relTimeToSeconds(tagText(posBody, "TrackDuration"));
                                           if (rotatedSec > 0 && duration > 0) {
-                                              const double original = std::fmod(m_signageOffset + rotatedSec, duration);
-                                              if (!m_hasSaved || qAbs(m_savedSec - original) >= 4) {
-                                                  const QFileInfo output(outputPath());
-                                                  m_savedSec = original;
-                                                  m_savedDuration = duration;
-                                                  m_savedSize = output.size();
-                                                  m_savedMtime = output.lastModified().toSecsSinceEpoch();
-                                                  m_hasSaved = true;
+                                              const double offset = m_signageOffsets.value(tv.profileId, 0);
+                                              const double original = std::fmod(offset + rotatedSec, duration);
+                                              SavedPosition &saved = m_positions[tv.profileId];
+                                              if (!saved.has || qAbs(saved.sec - original) >= 4) {
+                                                  const QFileInfo output(outputPath(tv.profileId));
+                                                  saved.sec = original;
+                                                  saved.duration = duration;
+                                                  saved.size = output.size();
+                                                  saved.mtime = output.lastModified().toSecsSinceEpoch();
+                                                  saved.has = true;
                                                   savePositions();
                                               }
                                           }
@@ -1827,7 +2499,8 @@ void Backend::pollSignage() {
                      if (state == "STOPPED" || state == "NO_MEDIA_PRESENT" || state == "ERROR_OCCURRED") {
                          // Within this session the served file already starts at
                          // the resume offset, so a plain replay continues the loop.
-                         setAndPlay(tv.controlUrl, [this, tv, finishOne](bool played, int) {
+                         setAndPlay(tv.controlUrl, m_signageInners.value(tv.profileId),
+                                  [this, tv, finishOne](bool played, int) {
                              if (!played) {
                                  for (int i = 0; i < m_active.size(); ++i) {
                                      if (m_active.at(i).controlUrl == tv.controlUrl
@@ -1858,11 +2531,30 @@ void Backend::stopSignage() {
     const QVector<ActiveTv> active = m_active;
     // A deliberate stop restarts from the top next time; only a failure
     // (this process dying, the TV dropping) keeps the saved position.
-    if (m_hasSaved) {
-        m_hasSaved = false;
-        m_savedSec = 0;
-        savePositions();
+    // Every profile that was showing forgets its position, so each one
+    // restarts at its own top independently of the others.
+    QStringList stoppedProfiles;
+    for (const ActiveTv &tv : active) {
+        if (!stoppedProfiles.contains(tv.profileId))
+            stoppedProfiles.append(tv.profileId);
     }
+    for (const QString &id : m_signageOffsets.keys()) {
+        if (!stoppedProfiles.contains(id))
+            stoppedProfiles.append(id);
+    }
+    bool cleared = false;
+    for (const QString &id : stoppedProfiles) {
+        SavedPosition &saved = m_positions[id];
+        if (saved.has) {
+            saved.has = false;
+            saved.sec = 0;
+            cleared = true;
+        }
+    }
+    if (cleared)
+        savePositions();
+    m_signageOffsets.clear();
+    m_signageInners.clear();
     m_active.clear();
     const bool wasSignage = m_signage;
     m_signage = false;

@@ -654,6 +654,61 @@ private slots:
         QVERIFY(missing.startsWith("HTTP/1.1 404"));
     }
 
+    void loopServerServesEachProfileRoute() {
+        QTemporaryDir dir;
+        const QString windowPath = dir.filePath("loop.mp4");
+        const QString counterPath = dir.filePath("loop-profile-2.mp4");
+        QVERIFY(write(windowPath, "0123456789abcdef"));
+        QVERIFY(write(counterPath, "ABCDEFGHIJ"));
+        LoopServer server;
+        QVERIFY(server.serveFile("/loop.mp4", windowPath, "127.0.0.1"));
+        QVERIFY(server.serveFile("/loop-profile-2.mp4", counterPath, "127.0.0.1"));
+        QVERIFY(server.urlForRoute("/loop.mp4").endsWith("/loop.mp4"));
+        QVERIFY(server.urlForRoute("/loop-profile-2.mp4").endsWith("/loop-profile-2.mp4"));
+        QVERIFY(server.url().endsWith("/loop.mp4"));
+
+        auto exchange = [&](const QUrl &url, const QByteArray &request) {
+            QTcpSocket socket;
+            socket.connectToHost(url.host(), quint16(url.port()));
+            if (!socket.waitForConnected(3000))
+                return QByteArray();
+            QEventLoop loop;
+            QTimer::singleShot(8000, &loop, &QEventLoop::quit);
+            QObject::connect(&socket, &QTcpSocket::disconnected, &loop, &QEventLoop::quit);
+            socket.write(request);
+            loop.exec();
+            return socket.readAll();
+        };
+
+        // Both loops are served at once, each at its own route, with ranges.
+        const QUrl windowUrl(server.urlForRoute("/loop.mp4"));
+        const QUrl counterUrl(server.urlForRoute("/loop-profile-2.mp4"));
+        const QByteArray window = exchange(windowUrl, "GET /loop.mp4 HTTP/1.1\r\nHost: x\r\n\r\n");
+        QVERIFY(window.startsWith("HTTP/1.1 200"));
+        QVERIFY(window.endsWith("0123456789abcdef"));
+        const QByteArray counter =
+            exchange(counterUrl, "GET /loop-profile-2.mp4 HTTP/1.1\r\nHost: x\r\nRange: bytes=2-5\r\n\r\n");
+        QVERIFY(counter.startsWith("HTTP/1.1 206"));
+        QVERIFY(counter.contains("Content-Range: bytes 2-5/10"));
+        QVERIFY(counter.endsWith("CDEF"));
+        const QByteArray missing =
+            exchange(counterUrl, "GET /loop-profile-9.mp4 HTTP/1.1\r\nHost: x\r\n\r\n");
+        QVERIFY(missing.startsWith("HTTP/1.1 404"));
+
+        // Removing one route leaves the other profile serving.
+        server.removeRoute("/loop-profile-2.mp4");
+        const QByteArray removed =
+            exchange(counterUrl, "GET /loop-profile-2.mp4 HTTP/1.1\r\nHost: x\r\n\r\n");
+        QVERIFY(removed.startsWith("HTTP/1.1 404"));
+        const QByteArray still = exchange(windowUrl, "GET /loop.mp4 HTTP/1.1\r\nHost: x\r\n\r\n");
+        QVERIFY(still.startsWith("HTTP/1.1 200"));
+
+        server.clearRoutes();
+        QVERIFY(server.urlForRoute("/loop.mp4").isEmpty());
+        const QByteArray gone = exchange(windowUrl, "GET /loop.mp4 HTTP/1.1\r\nHost: x\r\n\r\n");
+        QVERIFY(gone.startsWith("HTTP/1.1 404"));
+    }
+
     void signageCastsToFakeTvAndStops() {
         QTemporaryDir dir;
         {
@@ -699,6 +754,329 @@ private slots:
         bool stopped = false;
         backend.stopRenderer(QUrl(tv.descriptionUrl()), [&stopped](bool ok) { stopped = ok; });
         QTRY_VERIFY(stopped);
+    }
+
+    void profilesMigrateLegacyPlaylistWithoutLoss() {
+        QTemporaryDir dir;
+        QVERIFY(write(dir.filePath("loop.mp4"), "rendered-loop-bytes"));
+        const QFileInfo loopInfo(dir.filePath("loop.mp4"));
+        QVERIFY(write(dir.filePath("positions.json"),
+                      QString("{\"sec\":42,\"duration\":200,\"size\":%1,\"mtime\":%2}")
+                          .arg(loopInfo.size())
+                          .arg(loopInfo.lastModified().toSecsSinceEpoch())
+                          .toUtf8()));
+        QVERIFY(write(dir.filePath("playlist.json"),
+                      R"({"items":[{"kind":"text","title":"Old","text":"Body","duration":5}],)"
+                      R"("fadeSeconds":2,"kenBurns":false})"));
+
+        Backend backend(nullptr, dir.path());
+        backend.loadPlaylist();
+        // The one saved playlist becomes Default: items, transition,
+        // photo motion, loop file, and saved position all carry over.
+        QCOMPARE(backend.profiles().size(), 1);
+        QCOMPARE(backend.profiles().first().toMap().value("id").toString(), QString("default"));
+        QCOMPARE(backend.profiles().first().toMap().value("name").toString(), QString("Default"));
+        QCOMPARE(backend.items().size(), 1);
+        QCOMPARE(backend.items().first().toMap().value("title").toString(), QString("Old"));
+        QCOMPARE(backend.fadeSeconds(), 2.0);
+        QVERIFY(!backend.kenBurns());
+        QCOMPARE(backend.profileOutputPath("default"), dir.filePath("loop.mp4"));
+        QCOMPARE(backend.renderedPath(), dir.filePath("loop.mp4"));
+        QCOMPARE(backend.resumePosition(), 42.0);
+        QCOMPARE(backend.resumePositionFor("default"), 42.0);
+
+        // The next save writes the profiles form, and reloads unchanged.
+        backend.addTextSlide("New", "Added after migration", 4);
+        QFile saved(dir.filePath("playlist.json"));
+        QVERIFY(saved.open(QIODevice::ReadOnly));
+        const QJsonObject root = QJsonDocument::fromJson(saved.readAll()).object();
+        QVERIFY(root.contains("profiles"));
+        QVERIFY(!root.contains("items"));
+        Backend reloaded(nullptr, dir.path());
+        reloaded.loadPlaylist();
+        QCOMPARE(reloaded.items().size(), 2);
+        QCOMPARE(reloaded.resumePositionFor("default"), 42.0);
+    }
+
+    void profilesKeepSeparatePlaylistsAndSettings() {
+        QTemporaryDir dir;
+        Backend backend(nullptr, dir.path());
+        backend.loadPlaylist();
+        backend.addTextSlide("Window", "Storefront", 6);
+        backend.setFadeSeconds(2);
+
+        // Creating a profile switches to it, with fresh settings.
+        const QString counterId = backend.addProfile("Counter");
+        QVERIFY(!counterId.isEmpty());
+        QVERIFY(counterId != "default");
+        QCOMPARE(backend.currentProfileId(), counterId);
+        QCOMPARE(backend.items().size(), 0);
+        QCOMPARE(backend.fadeSeconds(), 1.0);
+        QVERIFY(backend.kenBurns());
+        backend.addTextSlide("Counter", "Balcony", 4);
+        backend.setFadeSeconds(0.5);
+        backend.setKenBurns(false);
+
+        // Each profile keeps its own items and its own settings.
+        backend.setCurrentProfile("default");
+        QCOMPARE(backend.items().size(), 1);
+        QCOMPARE(backend.items().first().toMap().value("title").toString(), QString("Window"));
+        QCOMPARE(backend.fadeSeconds(), 2.0);
+        QVERIFY(backend.kenBurns());
+        backend.setCurrentProfile(counterId);
+        QCOMPARE(backend.items().first().toMap().value("title").toString(), QString("Counter"));
+        QCOMPARE(backend.fadeSeconds(), 0.5);
+        QVERIFY(!backend.kenBurns());
+
+        backend.renameProfile(counterId, "Balcony");
+        QCOMPARE(backend.currentProfileName(), QString("Balcony"));
+        QVERIFY(backend.profileNames().contains("Balcony"));
+        QVERIFY(!backend.profileNames().contains("Counter"));
+
+        // A duplicate name is made unique rather than two profiles sharing it.
+        const QString duplicateId = backend.addProfile("Balcony");
+        QCOMPARE(backend.currentProfileName(), QString("Balcony (2)"));
+        backend.removeProfile(duplicateId);
+        QCOMPARE(backend.profiles().size(), 2);
+        QCOMPARE(backend.currentProfileId(), QString("default"));
+
+        // Names, items, and the current profile persist across a reload.
+        backend.setCurrentProfile(counterId);
+        Backend reloaded(nullptr, dir.path());
+        reloaded.loadPlaylist();
+        QCOMPARE(reloaded.currentProfileId(), counterId);
+        QCOMPARE(reloaded.currentProfileName(), QString("Balcony"));
+        QCOMPARE(reloaded.items().first().toMap().value("text").toString(), QString("Balcony"));
+
+        // Deleting a profile leaves the others; the last one cannot go.
+        reloaded.removeProfile(counterId);
+        QCOMPARE(reloaded.profiles().size(), 1);
+        QCOMPARE(reloaded.currentProfileId(), QString("default"));
+        QCOMPARE(reloaded.items().first().toMap().value("title").toString(), QString("Window"));
+        reloaded.removeProfile("default");
+        QCOMPARE(reloaded.profiles().size(), 1);
+    }
+
+    void tvProfileAssignmentPersistsByDescriptionUrl() {
+        QTemporaryDir dir;
+        const QString url = "http://127.0.0.1:9197/dmr";
+        QString counterId;
+        {
+            Backend backend(nullptr, dir.path());
+            backend.loadPlaylist();
+            counterId = backend.addProfile("Counter");
+            backend.addTvDescriptionUrl(url);
+            backend.setTvChosen(0, true);
+            backend.setTvProfile(0, "default");
+            QCOMPARE(backend.tvs().first().toMap().value("profileId").toString(), QString("default"));
+            backend.setTvProfile(0, counterId);
+            QCOMPARE(backend.tvs().first().toMap().value("profileName").toString(), QString("Counter"));
+            // An unknown profile id changes nothing.
+            backend.setTvProfile(0, "no-such-profile");
+            QCOMPARE(backend.tvs().first().toMap().value("profileId").toString(), counterId);
+        }
+
+        Backend reloaded(nullptr, dir.path());
+        reloaded.loadPlaylist();
+        reloaded.addTvDescriptionUrl(url);
+        QCOMPARE(reloaded.tvs().first().toMap().value("profileId").toString(), counterId);
+        QCOMPARE(reloaded.tvs().first().toMap().value("profileName").toString(), QString("Counter"));
+
+        // Deleting the assigned profile moves the TV to Default.
+        reloaded.removeProfile(counterId);
+        QCOMPARE(reloaded.tvs().first().toMap().value("profileId").toString(), QString("default"));
+    }
+
+    void signageCastsEachTvItsOwnProfileAndResumesIndependently() {
+        QTemporaryDir dir;
+        QString counterId;
+        QString counterPath;
+        {
+            Backend setup(nullptr, dir.path());
+            setup.loadPlaylist();
+            setup.addTextSlide("Window", "Storefront loop", 6);
+            counterId = setup.addProfile("Counter");
+            setup.addTextSlide("Counter", "Balcony loop", 6);
+            counterPath = setup.profileOutputPath(counterId);
+        }
+        QVERIFY(write(dir.filePath("loop.mp4"), "window-loop-bytes-0123"));
+        QVERIFY(write(counterPath, "counter-loop-bytes-0123"));
+
+        FakeTv windowTv;
+        FakeTv counterTv;
+        QVERIFY(windowTv.start());
+        QVERIFY(counterTv.start());
+        windowTv.positionSec = 83;
+        counterTv.positionSec = 41;
+
+        Backend backend(nullptr, dir.path());
+        backend.loadPlaylist();
+        backend.addTvDescriptionUrl(windowTv.descriptionUrl());
+        backend.addTvDescriptionUrl(counterTv.descriptionUrl());
+        backend.setTvProfile(0, "default");
+        backend.setTvProfile(1, counterId);
+        QCOMPARE(backend.chosenCount(), 2);
+
+        backend.startSignage();
+        QTRY_VERIFY_WITH_TIMEOUT(windowTv.actions.contains("Play"), 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(counterTv.actions.contains("Play"), 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(backend.signageActive(), 8000);
+
+        // Each TV was handed its own profile's URL, at the same time.
+        QVERIFY(windowTv.lastSetBody.contains("/loop.mp4"));
+        QVERIFY(!windowTv.lastSetBody.contains(Backend::routeForProfile(counterId)));
+        QVERIFY(counterTv.lastSetBody.contains(Backend::routeForProfile(counterId)));
+        QVERIFY(windowTv.lastSetBody != counterTv.lastSetBody);
+        QVERIFY(backend.profileServerUrl("default").endsWith("/loop.mp4"));
+        QVERIFY(backend.profileServerUrl(counterId).endsWith(Backend::routeForProfile(counterId)));
+
+        // A poll while playing saves each profile's position separately.
+        backend.pollNow();
+        QTRY_COMPARE_WITH_TIMEOUT(backend.resumePositionFor("default"), 83.0, 8000);
+        QTRY_COMPARE_WITH_TIMEOUT(backend.resumePositionFor(counterId), 41.0, 8000);
+        Backend reloaded(nullptr, dir.path());
+        reloaded.loadPlaylist();
+        QCOMPARE(reloaded.resumePositionFor("default"), 83.0);
+        QCOMPARE(reloaded.resumePositionFor(counterId), 41.0);
+
+        backend.stopSignage();
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.signageActive(), 8000);
+        QCOMPARE(backend.resumePositionFor("default"), 0.0);
+        QCOMPARE(backend.resumePositionFor(counterId), 0.0);
+    }
+
+    void profileRendersItsOwnLoopAndCastsIt() {
+        QVERIFY2(!QStandardPaths::findExecutable("ffmpeg").isEmpty(), "ffmpeg not found");
+        QVERIFY2(!QStandardPaths::findExecutable("ffprobe").isEmpty(), "ffprobe not found");
+        QTemporaryDir dir;
+        const QByteArray png = QByteArray::fromBase64(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg==");
+        QVERIFY(!png.isEmpty());
+        const QByteArray sentinel = "default-loop-sentinel-bytes";
+        QVERIFY(write(dir.filePath("loop.mp4"), sentinel));
+        FakePicker picker;
+        QString counterId;
+        QString counterPath;
+        {
+            Backend setup(&picker, dir.path());
+            setup.loadPlaylist();
+            setup.addTextSlide("Window", "Storefront loop", 6);
+            counterId = setup.addProfile("Counter");
+            QVERIFY(write(dir.filePath("counter.png"), png));
+            picker.select({QUrl::fromLocalFile(dir.filePath("counter.png"))});
+            QCOMPARE(setup.items().size(), 1);
+            setup.setItemDuration(0, 2);
+            counterPath = setup.profileOutputPath(counterId);
+        }
+        QVERIFY(!QFileInfo::exists(counterPath));
+
+        FakeTv tv;
+        QVERIFY(tv.start());
+        Backend backend(&picker, dir.path());
+        backend.loadPlaylist();
+        backend.addTvDescriptionUrl(tv.descriptionUrl());
+        QCOMPARE(backend.tvs().first().toMap().value("profileId").toString(), counterId);
+
+        // Start renders the assigned profile's loop, leaves Default's
+        // alone, and casts the new file at that profile's own route.
+        backend.startSignage();
+        QTRY_VERIFY_WITH_TIMEOUT(tv.actions.contains("Play"), 60000);
+        QTRY_VERIFY_WITH_TIMEOUT(backend.signageActive(), 8000);
+        QVERIFY(QFileInfo::exists(counterPath));
+        QVERIFY(QFileInfo(counterPath).size() > 1000);
+        QFile sentinelFile(dir.filePath("loop.mp4"));
+        QVERIFY(sentinelFile.open(QIODevice::ReadOnly));
+        QCOMPARE(sentinelFile.readAll(), sentinel);
+        QVERIFY(tv.lastSetBody.contains(Backend::routeForProfile(counterId)));
+
+        backend.stopSignage();
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.signageActive(), 8000);
+    }
+
+    void windowProfilesDriveTheUi() {
+        QTemporaryDir dir;
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+        Backend backend(nullptr, dir.path());
+        backend.loadPlaylist();
+        backend.addTextSlide("Sale", "Half price today", 6);
+        FakeTv tv;
+        QVERIFY(tv.start());
+        backend.addTvDescriptionUrl(tv.descriptionUrl());
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
+
+        auto *profileCombo = item(window->contentItem(), "profileCombo");
+        QVERIFY(profileCombo);
+        QCOMPARE(profileCombo->property("currentIndex").toInt(), 0);
+        QCOMPARE(backend.currentProfileName(), QString("Default"));
+
+        // New profile: the dialog names it, and the window switches to it.
+        auto *newButton = item(window->contentItem(), "newProfileButton");
+        QVERIFY(newButton);
+        QVERIFY(QMetaObject::invokeMethod(newButton, "clicked"));
+        auto *dialog = window->findChild<QObject *>("profileDialog");
+        QVERIFY(dialog);
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        auto *nameField = qobject_cast<QQuickItem *>(window->findChild<QObject *>("profileNameField"));
+        QVERIFY(nameField);
+        nameField->forceActiveFocus();
+        nameField->setProperty("text", "Counter");
+        QCOMPARE(backend.profiles().size(), 1);
+        QMetaObject::invokeMethod(dialog, "accept");
+        QTRY_COMPARE(backend.profiles().size(), 2);
+        QTRY_COMPARE(backend.currentProfileName(), QString("Counter"));
+        QTRY_COMPARE(profileCombo->property("currentIndex").toInt(), 1);
+
+        // The TV row's profile combo follows the backend assignment and
+        // drives it back when its activated signal fires.
+        auto *tvCombo = item(window->contentItem(), "tvProfileCombo");
+        QVERIFY(tvCombo);
+        backend.setTvProfile(0, "default");
+        QTRY_COMPARE(tvCombo->property("currentIndex").toInt(), 0);
+        QVERIFY(QMetaObject::invokeMethod(tvCombo, "activated", Q_ARG(int, 1)));
+        QTRY_COMPARE(backend.tvs().first().toMap().value("profileId").toString(),
+                     backend.currentProfileId());
+
+        // Rename through the same dialog, prefilled with the current name.
+        auto *renameButton = item(window->contentItem(), "renameProfileButton");
+        QVERIFY(renameButton);
+        QVERIFY(QMetaObject::invokeMethod(renameButton, "clicked"));
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QTRY_COMPARE(nameField->property("text").toString(), QString("Counter"));
+        nameField->setProperty("text", "Balcony");
+        QMetaObject::invokeMethod(dialog, "accept");
+        QTRY_COMPARE(backend.currentProfileName(), QString("Balcony"));
+
+        // Delete through its confirmation dialog; Default remains.
+        auto *deleteButton = item(window->contentItem(), "deleteProfileButton");
+        QVERIFY(deleteButton);
+        QVERIFY(QMetaObject::invokeMethod(deleteButton, "clicked"));
+        auto *deleteDialog = window->findChild<QObject *>("deleteProfileDialog");
+        QVERIFY(deleteDialog);
+        QTRY_VERIFY(deleteDialog->property("opened").toBool());
+        QMetaObject::invokeMethod(deleteDialog, "accept");
+        QTRY_COMPARE(backend.profiles().size(), 1);
+        QTRY_COMPARE(backend.currentProfileName(), QString("Default"));
+
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        QCoreApplication::removeTranslator(&translator);
     }
 
     void themeFallsBack() {

@@ -7,21 +7,56 @@
 
 LoopServer::LoopServer(QObject *parent) : QTcpServer(parent) {}
 
-bool LoopServer::start(const QString &filePath, const QString &hostIp) {
-    if (!QFileInfo::exists(filePath))
-        return false;
-    m_filePath = filePath;
-    m_hostIp = hostIp;
-    if (isListening())
-        return true;
-    // A stable port, so the one firewall rule the TV needs stays stable too.
-    if (listen(QHostAddress::AnyIPv4, 18080))
-        return true;
-    return listen(QHostAddress::AnyIPv4, 0);
+namespace {
+
+QString normalizedRoute(const QString &route) {
+    return route.startsWith('/') ? route : '/' + route;
 }
 
-void LoopServer::stop() {
-    close();
+bool ensureListening(LoopServer *server, QString *hostIp, const QString &requestedHostIp) {
+    if (!requestedHostIp.isEmpty())
+        *hostIp = requestedHostIp;
+    if (server->isListening())
+        return true;
+    // A stable port, so the one firewall rule the TV needs stays stable too.
+    if (server->listen(QHostAddress::AnyIPv4, 18080))
+        return true;
+    return server->listen(QHostAddress::AnyIPv4, 0);
+}
+
+} // namespace
+
+bool LoopServer::start(const QString &filePath, const QString &hostIp) {
+    return serveFile(QStringLiteral("/loop.mp4"), filePath, hostIp);
+}
+
+bool LoopServer::start(const QString &hostIp) {
+    return ensureListening(this, &m_hostIp, hostIp);
+}
+
+bool LoopServer::serveFile(const QString &route, const QString &filePath, const QString &hostIp) {
+    if (!QFileInfo::exists(filePath))
+        return false;
+    const QString normalized = normalizedRoute(route);
+    m_routes.insert(normalized, filePath);
+    if (normalized == QStringLiteral("/loop.mp4"))
+        m_filePath = filePath;
+    return ensureListening(this, &m_hostIp, hostIp);
+}
+
+void LoopServer::removeRoute(const QString &route) {
+    // Only the map entry goes: a session already streaming keeps the file
+    // it opened, so dropping a stale profile never cuts a playing TV off
+    // mid-refresh.
+    const QString normalized = normalizedRoute(route);
+    m_routes.remove(normalized);
+    if (normalized == QStringLiteral("/loop.mp4"))
+        m_filePath.clear();
+}
+
+void LoopServer::clearRoutes() {
+    m_routes.clear();
+    m_filePath.clear();
     for (auto it = m_sessions.begin(); it != m_sessions.end(); ++it) {
         it.key()->disconnectFromHost();
         delete it.value();
@@ -29,10 +64,24 @@ void LoopServer::stop() {
     m_sessions.clear();
 }
 
-QString LoopServer::url() const {
-    if (!isListening() || m_hostIp.isEmpty())
+void LoopServer::stop() {
+    close();
+    clearRoutes();
+}
+
+QString LoopServer::urlForRoute(const QString &route) const {
+    const QString normalized = normalizedRoute(route);
+    if (!isListening() || m_hostIp.isEmpty() || !m_routes.contains(normalized))
         return {};
-    return "http://" + m_hostIp + ':' + QString::number(serverPort()) + "/loop.mp4";
+    return "http://" + m_hostIp + ':' + QString::number(serverPort()) + normalized;
+}
+
+QString LoopServer::url() const {
+    if (m_routes.contains(QStringLiteral("/loop.mp4")))
+        return urlForRoute(QStringLiteral("/loop.mp4"));
+    if (!m_routes.isEmpty())
+        return urlForRoute(m_routes.firstKey());
+    return {};
 }
 
 void LoopServer::incomingConnection(qintptr socketDescriptor) {
@@ -89,13 +138,14 @@ void LoopServer::respond(QTcpSocket *socket, Session *session, const QString &he
         socket->write(response.toUtf8());
     };
 
-    if (path != "/loop.mp4" || (method != "GET" && method != "HEAD")) {
+    const QString filePath = m_routes.value(path, path == "/loop.mp4" ? m_filePath : QString());
+    if (filePath.isEmpty() || (method != "GET" && method != "HEAD")) {
         writeHeaders(404, "Not Found", 0);
         socket->disconnectFromHost();
         return;
     }
 
-    session->file.setFileName(m_filePath);
+    session->file.setFileName(filePath);
     if (!session->file.open(QIODevice::ReadOnly)) {
         writeHeaders(500, "Internal Server Error", 0);
         socket->disconnectFromHost();

@@ -12,11 +12,20 @@ stream; Loop renders a playlist into a stream worth leaving on all day.
 
 ## How it works
 
-1. **Playlist.** Add images and videos (multi-select file picker) and text
-   slides (title, message, seconds per slide). Reorder with Up/Down, remove
-   with the button or `Delete`. The playlist is saved as you edit it.
-2. **Render.** Press **Render loop** and ffmpeg turns every item into a
-   segment at one resolution (720p or 1080p), one frame rate, one codec —
+1. **Playlist profiles.** The playlist is one of possibly several named
+   profiles (**Playlist profile** dropdown; create, rename, or delete them
+   with the buttons beside it). Each profile has its own items, transition,
+   photo-motion, and watch-folder settings, and each TV is assigned to a
+   profile from the dropdown in its row — the assignment is remembered by
+   the TV's address, so it survives rescans and restarts. A playlist saved
+   before profiles existed becomes the **Default** profile unchanged, loop
+   file and all. Add images and videos (multi-select file picker) and text
+   slides (title, message, seconds per slide) to the profile in view.
+   Reorder with Up/Down, remove with the button or `Delete`. The playlist
+   is saved as you edit it.
+2. **Render.** Press **Render loop** and ffmpeg turns every item of the
+   profile in view into a segment at one resolution (720p or 1080p), one
+   frame rate, one codec —
    H.264 Main profile with a silent AAC track where an item has no sound —
    then joins them with faststart into a single `loop.mp4`. Text slides are
    drawn with the system's first Sans font. Between items, the playlist's
@@ -27,25 +36,33 @@ stream; Loop renders a playlist into a stream worth leaving on all day.
    sitting still: the master **Ken Burns** switch and each photo's own
    checkbox turn a slow zoom in, zoom out, or pan on or off per photo.
    Fades and photo motion re-encode, so that render takes longer; the
-   progress bar covers the join as well as the segments.
-3. **Serve + cast.** A small HTTP server in Loop serves that file with byte
-   ranges on port 18080; Loop finds TVs on the network (SSDP, then a direct
-   subnet probe for routers that block multicast), and plays the loop URL
-   on every checked TV via DLNA. A watchdog polls each TV and replays the
-   loop whenever it ends, for as long as Loop stays running. While playing,
-   Loop also saves the playback position; if the host dies or the TV drops
-   and you start again, playback resumes from that position — Samsung's
-   player refuses `Seek`, so Loop re-renders the loop rotated to start
-   there and plays that. A deliberate **Stop signage** forgets the position
-   and the next start begins at the top.
+   progress bar covers the join as well as the segments. Each profile
+   renders to its own file (`loop.mp4` for Default, `loop-profile-<n>.mp4`
+   for the rest); **Start signage** renders any assigned profile whose
+   loop is stale before casting.
+3. **Serve + cast.** A small HTTP server in Loop serves each rendered file
+   with byte ranges on port 18080, at its own URL (`/loop.mp4`,
+   `/loop-profile-<n>.mp4`, …); Loop finds TVs on the network (SSDP, then a
+   direct subnet probe for routers that block multicast), and plays each
+   checked TV the URL of the profile assigned to it via DLNA — different
+   TVs can show different loops at the same time. A watchdog polls each TV
+   and replays its loop whenever it ends, for as long as Loop stays
+   running. While playing, Loop also saves the playback position per
+   profile; if the host dies or a TV drops and you start again, each
+   profile resumes from its own position — Samsung's player refuses
+   `Seek`, so Loop re-renders each loop rotated to start there and plays
+   that. A deliberate **Stop signage** forgets the showing profiles'
+   positions and the next start begins at their tops.
 4. **Watch folder (optional).** Pick a folder with **Choose folder** and
-   Loop watches it: a photo or video dropped in joins the end of the
-   playlist, one deleted from the folder leaves it, and a file replaced in
+   Loop watches it for the profile in view: a photo or video dropped in
+   joins the end of that profile's playlist, one deleted from the folder
+   leaves it, and a file replaced in
    place re-renders. Files still being copied are waited out, and manual
    items (picker files, text slides) are never touched by the folder.
-   While signage is playing, any such change re-renders the loop and
-   replays the new version on the TVs by itself; while it is not, the
-   change just lands in the playlist for the next render. The checkbox
+   While signage is playing, any such change re-renders that profile's
+   loop and replays the new version on its TVs by itself; while it is not,
+   the change just lands in the playlist for the next render. Switching
+   profiles switches which folder is watched. The checkbox
    turns watching off for that folder (its items stay, as manual ones),
    and an empty or unreadable folder is reported on its own line without
    disturbing what is on the TVs. To take a watched file off the screens,
@@ -72,15 +89,18 @@ the TV's call — the render normalizes everything it can (see below).
 
 ## Usage
 
-1. **Add media** and/or **Add text slide** (`Ctrl+O` / `Ctrl+T`).
+1. Pick a profile under **Playlist profile** (or create one with
+   **New profile**), then **Add media** and/or **Add text slide**
+   (`Ctrl+O` / `Ctrl+T`).
 2. Optionally pick 720p or 1080p, a fade under **Transition**, and whether
    photos drift (**Ken Burns**, per photo in the list too), then
    **Render loop**. The rendered loop plays as a preview in the window
    (play/pause and scrub, muted) so text, color, and order can be checked
-   before anything reaches a TV; the preview follows the playlist, so
-   editing after a render clears it until the next render.
-3. Check the TVs to show on, press **Start signage** (or `Space`).
-   **Stop signage** ends playback everywhere.
+   before anything reaches a TV; the preview follows the profile in view,
+   so editing after a render clears it until the next render.
+3. Check the TVs to show on and assign each one its profile (dropdown in
+   the TV's row), press **Start signage** (or `Space`). **Stop signage**
+   ends playback everywhere. Repeat steps 1–2 for each group of TVs.
 
 ### Command line
 
@@ -88,14 +108,15 @@ For scripts and agents; every command takes `--json` and exits 0 or 1.
 
 | Command | What it does |
 | --- | --- |
-| `loop check` | Scan for DLNA TVs; exit 1 when none answers |
-| `loop render` | Render the saved playlist to the looping MP4 |
-| `loop play [--watch-folder <path>]` | Start signage and stay running (Ctrl+C stops); with a watch folder, dropped files re-render and replay by themselves |
+| `loop check` | Scan for DLNA TVs (with each TV's assigned profile); exit 1 when none answers |
+| `loop render` | Render every saved profile to its own looping MP4 |
+| `loop play [--profile <name-or-id>] [--watch-folder <path>]` | Start signage and stay running (Ctrl+C stops); each TV shows its assigned profile, or only the `--profile` TVs with that flag; with a watch folder, dropped files re-render and replay by themselves |
 | `loop stop` | Stop signage on one TV (`--tv`) or every found TV |
-| `loop status` | Report playback state per TV |
+| `loop status` | Report playback state per TV, with its assigned profile |
 
 `--tv <description-url>` targets one TV without scanning, e.g.
-`loop status --tv http://192.168.1.11:9197/dmr`.
+`loop status --tv http://192.168.1.11:9197/dmr`. With `play`, `--profile`
+assigns that one TV to the named profile.
 
 ## Shortcuts
 
@@ -118,6 +139,9 @@ For scripts and agents; every command takes `--json` and exits 0 or 1.
 - **Signage never starts / the TV says the resource is not found.** The TV
   downloads the loop from this machine's port 18080. Check the firewall rule
   above (TV's IP → 18080) and that Loop is still running.
+- **"Add at least one item first."** A checked TV is assigned to a profile
+  with no items yet. Switch to that profile, add media, and start again —
+  or assign the TV to a profile that has a playlist.
 - **"A playlist file is missing: …"** A file in the playlist was moved or
   deleted. Remove it from the list (it is marked *Missing*) or put it back.
 - **"No font was found to draw text slides."** Install a Sans font with a
@@ -141,10 +165,11 @@ compiler, Qt 6 base/declarative/svg/wayland/multimedia modules, `ffmpeg`):
 cmake --install build --prefix ~/.local # install for this user (launcher)
 ```
 
-The logic lives in `src/backend.{h,cpp}` (playlist, ffmpeg render pipeline,
-TV discovery, DLNA playback, and the replay watchdog), `src/loopserver.*`
-(the range-serving HTTP server), and `src/portalfilepicker.*` (the portal
-file chooser, adapted from Omacut); `src/Main.qml` and `src/Preview.qml`
+The logic lives in `src/backend.{h,cpp}` (playlist profiles, ffmpeg render
+pipeline, TV discovery, DLNA playback, and the replay watchdog),
+`src/loopserver.*` (the range-serving HTTP server, one route per profile),
+and `src/portalfilepicker.*` (the portal file chooser, adapted from
+Omacut); `src/Main.qml` and `src/Preview.qml`
 (the in-window loop player, mounted by a Loader only while a rendered loop
 is current) are layout and keys only.
 Tests drive the real window and the DLNA flow against a fake TV, serve real

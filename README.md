@@ -12,14 +12,18 @@ stream; Loop renders a playlist into a stream worth leaving on all day.
 
 ## How it works
 
-1. **Playlist.** Add images and videos (multi-select file picker) and text
-   slides (title, message, seconds per slide). Reorder with Up/Down, remove
-   with the button or `Delete`. The playlist is saved as you edit it.
+1. **Playlist.** Add images and videos (multi-select file picker), text
+   slides (title, message, seconds per slide), and clock slides (Qt time and
+   date formats, seconds per slide). Reorder with Up/Down, remove with the
+   button or `Delete`. The playlist is saved as you edit it. Text slides may
+   also use the `{time}`, `{date}`, and `{weekday}` placeholders.
 2. **Render.** Press **Render loop** and ffmpeg turns every item into a
    segment at one resolution (720p or 1080p), one frame rate, one codec —
    H.264 Main profile with a silent AAC track where an item has no sound —
    then concatenates them with faststart into a single `loop.mp4`. Text
-   slides are drawn with the system's first Sans font.
+   slides are drawn with the system's first Sans font; clock slides and
+   placeholders are formatted from the moment the render starts, in the
+   Omarchy language.
 3. **Serve + cast.** A small HTTP server in Loop serves that file with byte
    ranges on port 18080; Loop finds TVs on the network (SSDP, then a direct
    subnet probe for routers that block multicast), and plays the loop URL
@@ -29,7 +33,12 @@ stream; Loop renders a playlist into a stream worth leaving on all day.
    and you start again, playback resumes from that position — Samsung's
    player refuses `Seek`, so Loop re-renders the loop rotated to start
    there and plays that. A deliberate **Stop signage** forgets the position
-   and the next start begins at the top.
+   and the next start begins at the top. While signage plays, Loop also
+   watches the clock slides: when the time or date they would show changes
+   (respecting each slide's refresh interval — 0 means whenever the text
+   changes), it re-renders just those slides into a staged file beside the
+   playing loop and serves that file at the next natural replay, so the
+   clock catches up without interrupting playback mid-loop.
 
 The machine running Loop is the signage host: keep it awake and Loop open
 (or `loop play` running) while the signs are up.
@@ -52,7 +61,8 @@ the TV's call — the render normalizes everything it can (see below).
 
 ## Usage
 
-1. **Add media** and/or **Add text slide** (`Ctrl+O` / `Ctrl+T`).
+1. **Add media** and/or **Add text slide** and/or **Add clock slide**
+   (`Ctrl+O` / `Ctrl+T` / `Ctrl+Shift+T`).
 2. Optionally pick 720p or 1080p, then **Render loop**.
 3. Check the TVs to show on, press **Start signage** (or `Space`).
    **Stop signage** ends playback everywhere.
@@ -79,6 +89,7 @@ For scripts and agents; every command takes `--json` and exits 0 or 1.
 | `Space` | Start or stop signage |
 | `Ctrl+O` | Add media |
 | `Ctrl+T` | Add a text slide |
+| `Ctrl+Shift+T` | Add a clock slide |
 | `Delete` | Remove the selected item |
 | `Ctrl+R` | Scan for TVs |
 | `?` | Show or hide the shortcuts |
@@ -97,6 +108,11 @@ For scripts and agents; every command takes `--json` and exits 0 or 1.
   deleted. Remove it from the list (it is marked *Missing*) or put it back.
 - **"No font was found to draw text slides."** Install a Sans font with a
   Bold face (e.g. `noto-fonts` or `ttf-dejavu`).
+- **A clock slide shows an old time.** A clock updates when the loop next
+  restarts on the TV: Loop stages the refreshed loop in the background and
+  serves it at the replay, so a very long loop keeps showing the time it was
+  rendered at until its next turn, and a per-slide refresh interval delays
+  the update by design.
 - **The TV stops when the loop ends.** The watchdog lives in Loop: if Loop
   (or `loop play`) is not running, nothing replays the loop. Keep the host
   awake for the whole showing.
@@ -117,7 +133,8 @@ TV discovery, DLNA playback, and the replay watchdog), `src/loopserver.*`
 (the range-serving HTTP server), and `src/portalfilepicker.*` (the portal
 file chooser, adapted from Omacut); `src/Main.qml` is layout and keys only.
 Tests drive the real window and the DLNA flow against a fake TV, serve real
-byte ranges from the loop server, and check the i18n catalogs (`en.json` is
+byte ranges from the loop server, render a real clock slide and promote its
+staged refresh at the replay, and check the i18n catalogs (`en.json` is
 the source list; `da` and `pt` ship complete).
 
 ## License

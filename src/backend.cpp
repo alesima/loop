@@ -91,6 +91,9 @@ Backend::Backend(FilePicker *picker, const QString &appDataDir, QObject *parent)
     m_poll = new QTimer(this);
     m_poll->setInterval(5000);
     connect(m_poll, &QTimer::timeout, this, [this] { pollSignage(); });
+    m_clockTimer = new QTimer(this);
+    m_clockTimer->setSingleShot(true);
+    connect(m_clockTimer, &QTimer::timeout, this, [this] { checkClockRefresh(); });
     m_server = new LoopServer(this);
     m_watchWatcher = new QFileSystemWatcher(this);
     m_watchTimer = new QTimer(this);
@@ -287,8 +290,10 @@ void Backend::updatePollTimer() {
     if (m_monitoring && m_signage && !m_startingSignage) {
         if (!m_poll->isActive())
             m_poll->start();
+        scheduleClockTimer();
     } else {
         m_poll->stop();
+        m_clockTimer->stop();
     }
 }
 
@@ -540,6 +545,13 @@ void Backend::loadPlaylist() {
     QDir().mkpath(appDir());
     m_profiles.clear();
     m_tvProfiles.clear();
+    // The loops on disk say nothing about what their clock items showed,
+    // so the next start formats them fresh instead of trusting stale files.
+    m_clockSnapshots.clear();
+    m_clockRenderedAts.clear();
+    m_pendingClockRefresh = false;
+    m_pendingClockProfileId.clear();
+    m_clockRefreshFailedProfiles.clear();
     auto parseItems = [](const QJsonArray &array) {
         QVector<Item> items;
         for (const QJsonValue &value : array) {
@@ -549,11 +561,14 @@ void Backend::loadPlaylist() {
             item.path = object.value("path").toString();
             item.title = object.value("title").toString();
             item.text = object.value("text").toString();
+            item.timeFormat = object.value("timeFormat").toString();
+            item.dateFormat = object.value("dateFormat").toString();
+            item.refreshSec = object.value("refresh").toInt(0);
             item.duration = object.value("duration").toInt(8);
             item.kenBurns = object.value("kenBurns").toBool(true);
             item.kenBurnsDirection = normalizedKenBurnsDirection(object.value("kenBurnsDirection").toString());
             item.fromWatch = object.value("watch").toBool();
-            if (item.kind == "image" || item.kind == "video" || item.kind == "text")
+            if (item.kind == "image" || item.kind == "video" || item.kind == "text" || item.kind == "clock")
                 items.append(item);
         }
         return items;
@@ -650,6 +665,9 @@ void Backend::savePlaylist() {
                                      {"path", item.path},
                                      {"title", item.title},
                                      {"text", item.text},
+                                     {"timeFormat", item.timeFormat},
+                                     {"dateFormat", item.dateFormat},
+                                     {"refresh", item.refreshSec},
                                      {"duration", item.duration},
                                      {"kenBurns", item.kenBurns},
                                      {"kenBurnsDirection", item.kenBurnsDirection},
@@ -864,7 +882,16 @@ void Backend::rebuildItemsCache() {
     QVariantList cache;
     for (const Item &item : currentItems()) {
         QString title = item.title;
-        if (item.kind == "text") {
+        QString text = item.text;
+        if (item.kind == "clock") {
+            // The list shows what the clock slide would draw right now; the
+            // baked-in lines refresh with the loop itself.
+            const QStringList lines =
+                clockSlideLines(effectiveTimeFormat(item), effectiveDateFormat(item), QDateTime::currentDateTime(),
+                                QLocale());
+            title = lines.value(0);
+            text = lines.value(1);
+        } else if (item.kind == "text") {
             if (title.isEmpty())
                 title = item.text.split('\n').value(0);
         } else if (title.isEmpty()) {
@@ -872,13 +899,17 @@ void Backend::rebuildItemsCache() {
         }
         cache.append(QVariantMap{{"kind", item.kind},
                                  {"title", title},
-                                 {"text", item.text},
+                                 {"text", text},
                                  {"path", item.path},
+                                 {"timeFormat", item.timeFormat},
+                                 {"dateFormat", item.dateFormat},
+                                 {"refresh", item.refreshSec},
                                  {"duration", item.duration},
                                  {"kenBurns", item.kenBurns},
                                  {"kenBurnsDirection", item.kenBurnsDirection},
                                  {"watch", item.fromWatch},
-                                 {"missing", item.kind != "text" && !QFileInfo::exists(item.path)}});
+                                 {"missing", item.kind != "text" && item.kind != "clock"
+                                               && !QFileInfo::exists(item.path)}});
     }
     m_itemsCache = cache;
     emit itemsChanged();
@@ -996,6 +1027,23 @@ void Backend::addTextSlide(const QString &title, const QString &text, int durati
     item.kind = "text";
     item.title = title.trimmed();
     item.text = text.trimmed();
+    item.duration = qBound(2, duration, 600);
+    currentItems().append(item);
+    markCurrentDirty();
+    rebuildItemsCache();
+    savePlaylist();
+    if (m_state == State::Error || m_state == State::Idle)
+        setState(State::Idle);
+}
+
+void Backend::addClockSlide(const QString &timeFormat, const QString &dateFormat, int duration, int refreshSec) {
+    Item item;
+    item.kind = "clock";
+    item.timeFormat = timeFormat.trimmed();
+    item.dateFormat = dateFormat.trimmed();
+    if (item.timeFormat.isEmpty() && item.dateFormat.isEmpty())
+        item.timeFormat = QStringLiteral("HH:mm");
+    item.refreshSec = qBound(0, refreshSec, 86400);
     item.duration = qBound(2, duration, 600);
     currentItems().append(item);
     markCurrentDirty();
@@ -1533,6 +1581,104 @@ QString Backend::lanIpv4() {
     return {};
 }
 
+// --- clock formatting -----------------------------------------------------------
+
+QString Backend::formatClockLine(const QString &format, const QDateTime &when, const QLocale &locale) {
+    return format.isEmpty() ? QString() : locale.toString(when, format);
+}
+
+QStringList Backend::clockSlideLines(const QString &timeFormat, const QString &dateFormat, const QDateTime &when,
+                                     const QLocale &locale) {
+    if (timeFormat.trimmed().isEmpty() && dateFormat.trimmed().isEmpty())
+        return {formatClockLine(QStringLiteral("HH:mm"), when, locale), {}};
+    const QString timeLine = formatClockLine(timeFormat, when, locale);
+    const QString dateLine = formatClockLine(dateFormat, when, locale);
+    // The big bold line is the time when there is one, else the date.
+    return timeFormat.trimmed().isEmpty() ? QStringList{dateLine, {}} : QStringList{timeLine, dateLine};
+}
+
+QString Backend::expandClockPlaceholders(const QString &text, const QDateTime &when, const QLocale &locale) {
+    QString expanded = text;
+    expanded.replace(QStringLiteral("{time}"), formatClockLine(QStringLiteral("HH:mm"), when, locale));
+    expanded.replace(QStringLiteral("{date}"),
+                     formatClockLine(QStringLiteral("dddd, d MMMM yyyy"), when, locale));
+    expanded.replace(QStringLiteral("{weekday}"), formatClockLine(QStringLiteral("dddd"), when, locale));
+    return expanded;
+}
+
+bool Backend::containsClockPlaceholder(const QString &text) {
+    return text.contains(QStringLiteral("{time}")) || text.contains(QStringLiteral("{date}"))
+           || text.contains(QStringLiteral("{weekday}"));
+}
+
+bool Backend::clockRefreshDue(const QStringList &rendered, const QStringList &current, const QDateTime &renderedAt,
+                              const QDateTime &now, int intervalSec) {
+    if (rendered == current)
+        return false;
+    if (intervalSec <= 0 || !renderedAt.isValid())
+        return true;
+    return now >= renderedAt.addSecs(intervalSec);
+}
+
+int Backend::secondsUntilClockChange(const QString &timeFormat, const QString &dateFormat, const QDateTime &now) {
+    enum class Granularity { Never, Day, Hour, Minute, Second };
+    auto finest = [](const QString &format) {
+        Granularity found = Granularity::Never;
+        bool quoted = false;
+        for (int i = 0; i < format.size(); ++i) {
+            const QChar c = format.at(i);
+            if (c == QLatin1Char('\'')) {
+                // A doubled quote is a literal quote, not a quoted section.
+                if (quoted && i + 1 < format.size() && format.at(i + 1) == QLatin1Char('\''))
+                    ++i;
+                else
+                    quoted = !quoted;
+                continue;
+            }
+            if (quoted)
+                continue;
+            if (c == QLatin1Char('s'))
+                return Granularity::Second;
+            if (c == QLatin1Char('m'))
+                found = Granularity::Minute;
+            else if ((c == QLatin1Char('h') || c == QLatin1Char('H') || c == QLatin1Char('a')
+                      || c == QLatin1Char('A')) && found != Granularity::Minute)
+                found = Granularity::Hour;
+            else if ((c == QLatin1Char('d') || c == QLatin1Char('M') || c == QLatin1Char('y'))
+                     && found == Granularity::Never)
+                found = Granularity::Day;
+        }
+        return found;
+    };
+    const Granularity timeG = finest(timeFormat);
+    const Granularity dateG = finest(dateFormat);
+    const Granularity g = timeG == Granularity::Never ? dateG
+                            : dateG == Granularity::Never ? timeG
+                                                           : qMax(timeG, dateG);
+    switch (g) {
+    case Granularity::Second:
+        return 1;
+    case Granularity::Minute: {
+        const int sec = now.time().second();
+        return sec == 0 ? 60 : 60 - sec;
+    }
+    case Granularity::Hour: {
+        const int rem = 3600 - (now.time().minute() * 60 + now.time().second());
+        return rem <= 0 ? 3600 : rem;
+    }
+    case Granularity::Day: {
+        // Component arithmetic, not secsTo across midnight: the answer must
+        // not depend on the host timezone's DST rules for that night.
+        const int sinceMidnight = now.time().hour() * 3600 + now.time().minute() * 60 + now.time().second();
+        const int rem = 86400 - sinceMidnight;
+        return rem <= 0 ? 86400 : rem;
+    }
+    case Granularity::Never:
+        return -1;
+    }
+    return -1;
+}
+
 QString Backend::fontFile(bool bold) {
     const QStringList candidates = bold
                                        ? QStringList{"/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
@@ -1674,6 +1820,233 @@ QString Backend::concatListText(const QStringList &segments) {
     for (const QString &segment : segments)
         text += "file '" + QString(segment).replace('\'', "'\\''") + "'\n";
     return text;
+}
+
+// --- clock refresh ------------------------------------------------------------
+
+bool Backend::isDynamicItem(const Item &item) const {
+    return item.kind == "clock"
+           || (item.kind == "text" && (containsClockPlaceholder(item.title) || containsClockPlaceholder(item.text)));
+}
+
+QString Backend::effectiveTimeFormat(const Item &item) const {
+    if (item.kind != "clock")
+        return QStringLiteral("HH:mm");
+    return item.timeFormat.trimmed().isEmpty() && item.dateFormat.trimmed().isEmpty()
+               ? QStringLiteral("HH:mm")
+               : item.timeFormat;
+}
+
+QString Backend::effectiveDateFormat(const Item &item) const {
+    return item.kind == "clock" ? item.dateFormat : QStringLiteral("dddd, d MMMM yyyy");
+}
+
+QStringList Backend::dynamicItemLines(const Item &item, const QDateTime &when, const QLocale &locale) const {
+    if (item.kind == "clock")
+        return clockSlideLines(effectiveTimeFormat(item), effectiveDateFormat(item), when, locale);
+    if (item.kind != "text")
+        return {};
+    const QString expanded = expandClockPlaceholders(item.text, when, locale);
+    if (!item.title.isEmpty())
+        return {expandClockPlaceholders(item.title, when, locale), expanded};
+    return {expanded.split('\n').value(0), expanded.split('\n').mid(1).join('\n')};
+}
+
+QStringList Backend::clockSnapshotLines(const QString &profileId, const QDateTime &when,
+                                         const QLocale &locale) const {
+    QStringList lines;
+    const Profile *profile = profileById(profileId);
+    if (!profile)
+        return lines;
+    for (const Item &item : profile->items) {
+        if (isDynamicItem(item))
+            lines.append(dynamicItemLines(item, when, locale).join('\n'));
+    }
+    return lines;
+}
+
+bool Backend::clockDueNow(const QString &profileId, const QDateTime &now) const {
+    const Profile *profile = profileById(profileId);
+    if (!profile)
+        return false;
+    QVector<Item> dynamic;
+    for (const Item &item : profile->items) {
+        if (isDynamicItem(item))
+            dynamic.append(item);
+    }
+    if (dynamic.isEmpty())
+        return false;
+    const QStringList snapshot = m_clockSnapshots.value(profileId);
+    const QDateTime renderedAt = m_clockRenderedAts.value(profileId);
+    const QStringList current = clockSnapshotLines(profileId, now, QLocale());
+    if (current == snapshot)
+        return false;
+    if (current.size() != snapshot.size())
+        return true;
+    for (int i = 0; i < dynamic.size(); ++i) {
+        QStringList rendered{snapshot.value(i)};
+        QStringList nowLines{current.value(i)};
+        if (clockRefreshDue(rendered, nowLines, renderedAt, now, dynamic.at(i).refreshSec))
+            return true;
+    }
+    return false;
+}
+
+void Backend::checkClockRefresh() {
+    if (!m_signage || m_rendering || m_pendingClockRefresh)
+        return;
+    // One profile refreshes at a time: the first showing profile whose
+    // dynamic lines are due (a failed profile is not retried this session).
+    QStringList candidates = neededProfileIds();
+    if (candidates.isEmpty()) {
+        for (const ActiveTv &tv : m_active) {
+            if (!candidates.contains(tv.profileId))
+                candidates.append(tv.profileId);
+        }
+    }
+    const QDateTime now = QDateTime::currentDateTime();
+    for (const QString &id : candidates) {
+        if (!m_clockRefreshFailedProfiles.contains(id) && clockDueNow(id, now)) {
+            startClockRefresh(id);
+            return;
+        }
+    }
+    scheduleClockTimer();
+}
+
+void Backend::scheduleClockTimer() {
+    m_clockTimer->stop();
+    if (!m_signage || !m_monitoring || m_rendering || m_pendingClockRefresh)
+        return;
+    const QDateTime now = QDateTime::currentDateTime();
+    qint64 delayMs = 0;
+    bool hasCandidate = false;
+    QStringList candidates = neededProfileIds();
+    if (candidates.isEmpty()) {
+        for (const ActiveTv &tv : m_active) {
+            if (!candidates.contains(tv.profileId))
+                candidates.append(tv.profileId);
+        }
+    }
+    for (const QString &id : candidates) {
+        if (m_clockRefreshFailedProfiles.contains(id))
+            continue;
+        const Profile *profile = profileById(id);
+        if (!profile)
+            continue;
+        const QDateTime renderedAt = m_clockRenderedAts.value(id);
+        for (const Item &item : profile->items) {
+            if (!isDynamicItem(item))
+                continue;
+            // Due needs both: the text to have changed (at the next format
+            // boundary) and the item's own spacing to have elapsed. Waiting
+            // for just the spacing would re-ask forever when the text is
+            // static for hours, as a weekday-only clock is.
+            const int secs =
+                secondsUntilClockChange(effectiveTimeFormat(item), effectiveDateFormat(item), now);
+            if (secs < 0 && renderedAt.isValid())
+                continue;
+            qint64 candidate = secs < 0 ? 0 : secs * 1000LL;
+            if (item.refreshSec > 0 && renderedAt.isValid())
+                candidate = qMax(candidate, now.msecsTo(renderedAt.addSecs(item.refreshSec)));
+            if (!hasCandidate || candidate < delayMs) {
+                delayMs = candidate;
+                hasCandidate = true;
+            }
+        }
+    }
+    if (!hasCandidate)
+        return;
+    if (delayMs <= 0) {
+        checkClockRefresh();
+        return;
+    }
+    // A timer that fires late is harmless here: checkClockRefresh compares
+    // the formatted lines, and the 5 s poll asks again as a backstop.
+    m_clockTimer->start(static_cast<int>(qMin<qint64>(delayMs, 3600000)));
+}
+
+void Backend::startClockRefresh(const QString &profileId) {
+    // Background only: the state stays Signage and the playing loop keeps
+    // serving while ffmpeg rebuilds the dynamic segments into a staged
+    // file. A refresh that cannot even start must not retry every poll.
+    if ((fontFile(true).isEmpty() || fontFile(false).isEmpty())
+        || QStandardPaths::findExecutable("ffmpeg").isEmpty()) {
+        if (!m_clockRefreshFailedProfiles.contains(profileId))
+            m_clockRefreshFailedProfiles.append(profileId);
+        m_clockTimer->stop();
+        return;
+    }
+    QDir().mkpath(cacheDir());
+    m_renderProfileId = profileId;
+    m_renderMode = RenderMode::ClockRefresh;
+    m_signageAfterRender = false;
+    m_jobs.clear();
+    m_segmentsBuilt = false;
+    m_plannedTotal = 0;
+    m_plannedDone = 0;
+    m_renderProgress = 0;
+    emit renderProgressChanged();
+    m_ffmpegLog.clear();
+    m_rendering = true;
+    emit renderingChanged();
+    buildSegments();
+    m_jobIndex = 0;
+    runNextJob();
+}
+
+bool Backend::promotePendingLoop(const QString &profileId) {
+    const QString staged = cacheDir() + "/loop-next.mp4";
+    if (!m_pendingClockRefresh || m_pendingClockProfileId != profileId || !QFileInfo::exists(staged))
+        return false;
+    // Replacing the served file is only safe between loop turns, which is
+    // the one moment the callers use: a replay after the TV stopped, or a
+    // start before anything plays.
+    const QString destination = outputPath(profileId);
+    QFile::remove(destination);
+    if (!QFile::rename(staged, destination))
+        return false;
+    m_pendingClockRefresh = false;
+    m_pendingClockProfileId.clear();
+    if (Profile *profile = profileById(profileId))
+        profile->dirty = false;
+    m_signageOffsets[profileId] = 0;
+    // The saved position pointed into the old file; the next polls save
+    // against this one.
+    SavedPosition &saved = m_positions[profileId];
+    if (saved.has) {
+        saved.has = false;
+        saved.sec = 0;
+        savePositions();
+    }
+    if (m_signage) {
+        // Re-serve this profile's route from the promoted file and recast
+        // its TVs under a versioned URL, so no player serves a cached copy
+        // of the old loop at the plain route.
+        m_server->serveFile(routeForProfile(profileId), destination, lanIpv4());
+        ++m_loopRevision;
+        const QUrl url(profileServerUrl(profileId) + QStringLiteral("?v=")
+                       + QString::number(m_loopRevision));
+        m_signageInners[profileId] = setUriInner(
+            url, didlMetadata("Loop", url, m_signageMimes.value(profileId), m_signageFeatures.value(profileId)));
+        QStringList urls;
+        for (const QString &id : neededProfileIds())
+            urls.append(id == profileId ? url.toString() : profileServerUrl(id));
+        if (urls.isEmpty())
+            urls.append(url.toString());
+        m_serverUrl = urls.join(QStringLiteral(", "));
+        emit serverChanged();
+    }
+    return true;
+}
+
+double Backend::itemEffectiveDuration(const Item &item) const {
+    if (item.kind == "video") {
+        const double cap = item.duration;
+        return item.duration > 0 ? qMin(cap, item.probed > 0 ? item.probed : cap)
+                                 : (item.probed > 0 ? item.probed : 10);
+    }
+    return item.duration;
 }
 
 double Backend::effectiveFadeSeconds(const QVector<double> &durations, double fadeSeconds) {
@@ -1946,6 +2319,10 @@ void Backend::renderAll() {
 }
 
 bool Backend::queueRender(const QStringList &profileIds) {
+    // Deliberately no m_signage guard: the watch folder's autonomous refresh
+    // re-renders while signage is playing and replays the new loop. The
+    // clock refresh has its own entry point (startClockRefresh) and never
+    // comes through here.
     if (m_rendering)
         return false;
     QStringList ids;
@@ -1967,7 +2344,7 @@ bool Backend::queueRender(const QStringList &profileIds) {
             return false;
         }
         for (const Item &item : profile->items) {
-            if (item.kind != "text" && !QFileInfo::exists(item.path)) {
+            if (item.kind != "text" && item.kind != "clock" && !QFileInfo::exists(item.path)) {
                 setState(State::Error, -8, QFileInfo(item.path).fileName());
                 emit renderFinished(false);
                 return false;
@@ -1977,7 +2354,7 @@ bool Backend::queueRender(const QStringList &profileIds) {
     bool hasText = false;
     for (const QString &id : ids) {
         for (const Item &item : profileById(id)->items)
-            hasText = hasText || item.kind == "text";
+            hasText = hasText || item.kind == "text" || item.kind == "clock";
     }
     if (hasText && (fontFile(true).isEmpty() || fontFile(false).isEmpty())) {
         setState(State::Error, -6);
@@ -2003,6 +2380,7 @@ void Backend::startNextProfileRender() {
     QDir().mkpath(cacheDir());
     for (const QFileInfo &old : QDir(cacheDir()).entryInfoList({"seg-*.mp4"}))
         QFile::remove(old.absoluteFilePath());
+    m_renderMode = RenderMode::Normal;
     m_jobs.clear();
     m_segmentsBuilt = false;
     m_plannedTotal = 0;
@@ -2033,52 +2411,75 @@ void Backend::buildSegments() {
     m_jobIndex = 0;
     const int w = m_resolutionHeight >= 1080 ? 1920 : 1280;
     const int h = m_resolutionHeight >= 1080 ? 1080 : 720;
+    // Every dynamic line in this build is formatted from this one moment,
+    // and the snapshot taken from it is what later comparisons measure
+    // against — a render that straddles a minute boundary still shows one
+    // coherent time.
+    const QDateTime buildNow = QDateTime::currentDateTime();
+    const QLocale locale;
+    m_pendingClockSnapshot.clear();
+    m_pendingClockRenderedAt = buildNow;
+    bool reusedSegment = false;
     QStringList segments;
     QVector<double> durations;
     for (int i = 0; i < profile->items.size(); ++i) {
         const Item &item = profile->items.at(i);
         const QString segment = cacheDir() + QStringLiteral("/seg-%1.mp4").arg(i);
         segments.append(segment);
-        double effective = 0;
+        const double effective = itemEffectiveDuration(item);
+        m_plannedTotal += effective;
+        const bool dynamic = isDynamicItem(item);
+        if (dynamic)
+            m_pendingClockSnapshot.append(dynamicItemLines(item, buildNow, locale).join('\n'));
+        // A clock refresh re-encodes only what time changed; the other
+        // segments from the last full render still match this playlist
+        // (a manual render is what rebuilds them after an edit). The
+        // resolution must still be theirs: the concat copy cannot mix
+        // sizes.
+        if (m_renderMode == RenderMode::ClockRefresh && !dynamic && m_segmentsHeight == h
+            && QFileInfo::exists(segment)) {
+            m_plannedDone += effective;
+            durations.append(effective);
+            reusedSegment = true;
+            continue;
+        }
         QStringList args;
         if (item.kind == "image") {
-            effective = item.duration;
             args = imageSegmentArgs(item.path, segment, item.duration, w, h,
                                     profile->kenBurns && item.kenBurns, item.kenBurnsDirection);
         } else if (item.kind == "video") {
-            const double cap = item.duration;
-            const double probed = item.probed > 0 ? item.probed : cap;
-            effective = item.duration > 0 ? qMin(cap, probed) : (item.probed > 0 ? item.probed : 10);
             args = videoSegmentArgs(item.path, segment, item.duration, w, h, item.hasAudio);
         } else {
-            effective = item.duration;
             const QString titleFile = cacheDir() + QStringLiteral("/slide-%1-title.txt").arg(i);
             const QString bodyFile = cacheDir() + QStringLiteral("/slide-%1-body.txt").arg(i);
-            const QString titleText = item.title.isEmpty() ? item.text.split('\n').value(0) : item.title;
-            const QString bodyText = item.title.isEmpty() ? item.text.split('\n').mid(1).join('\n') : item.text;
+            const QStringList lines = dynamicItemLines(item, buildNow, locale);
             auto writeTextFile = [](const QString &path, const QString &content) {
                 QFile handle(path);
                 if (handle.open(QIODevice::WriteOnly))
                     handle.write(content.toUtf8());
             };
-            writeTextFile(titleFile, titleText);
-            writeTextFile(bodyFile, bodyText);
+            writeTextFile(titleFile, lines.value(0));
+            writeTextFile(bodyFile, lines.value(1));
             args = textSegmentArgs(segment, titleFile, bodyFile, fontFile(true), fontFile(false),
                                    item.duration, w, h);
         }
         durations.append(effective);
-        m_plannedTotal += effective;
         m_jobs.append(Job{args, i, effective});
     }
-    const QString tmpOut = outputPath(m_renderProfileId) + ".tmp.mp4";
+    if (!reusedSegment)
+        m_segmentsHeight = h;
+    // A refresh joins straight into the staged file; a normal render
+    // goes to the tmp file finishRender renames over the profile's loop.
+    const QString out = m_renderMode == RenderMode::ClockRefresh
+                            ? cacheDir() + "/loop-next.mp4"
+                            : outputPath(m_renderProfileId) + ".tmp.mp4";
     if (effectiveFadeSeconds(durations, profile->fadeSeconds) > 0) {
         // Fading re-encodes the joined loop instead of copying it, which is
         // the slow step; giving it the loop's own duration as its span keeps
         // the progress bar moving through it rather than sitting at 100%.
         const double loopDuration = plannedLoopDuration(durations, profile->fadeSeconds);
         m_plannedTotal += loopDuration;
-        m_jobs.append(Job{xfadeJoinArgs(segments, durations, profile->fadeSeconds, tmpOut, w, h), -1,
-                          loopDuration});
+        m_jobs.append(Job{xfadeJoinArgs(segments, durations, profile->fadeSeconds, out, w, h), -1, loopDuration});
         return;
     }
     const QString listFile = cacheDir() + "/concat.txt";
@@ -2086,7 +2487,7 @@ void Backend::buildSegments() {
     if (listHandle.open(QIODevice::WriteOnly))
         listHandle.write(concatListText(segments).toUtf8());
     m_jobs.append(Job{{"-y", "-f", "concat", "-safe", "0", "-i", listFile, "-c", "copy",
-                       "-movflags", "+faststart", tmpOut},
+                       "-movflags", "+faststart", out},
                       -1, 0});
 }
 
@@ -2147,6 +2548,25 @@ void Backend::finishRender(bool ok) {
     if (m_process->state() != QProcess::NotRunning)
         m_process->kill();
     const QString finishedProfileId = m_renderProfileId;
+    if (m_renderMode == RenderMode::ClockRefresh) {
+        // The staged loop waits beside the playing one; signage state and
+        // status stay untouched, and a failed refresh never disturbs what
+        // is on the TVs (and is not retried this session).
+        m_rendering = false;
+        emit renderingChanged();
+        if (ok && QFileInfo::exists(cacheDir() + "/loop-next.mp4")) {
+            m_pendingClockRefresh = true;
+            m_pendingClockProfileId = finishedProfileId;
+            m_clockSnapshots[finishedProfileId] = m_pendingClockSnapshot;
+            m_clockRenderedAts[finishedProfileId] = m_pendingClockRenderedAt;
+        } else if (!m_clockRefreshFailedProfiles.contains(finishedProfileId)) {
+            m_clockRefreshFailedProfiles.append(finishedProfileId);
+        }
+        m_renderProfileId.clear();
+        emit renderFinished(ok);
+        scheduleClockTimer();
+        return;
+    }
     if (ok) {
         const QString destination = outputPath(finishedProfileId);
         const QString tmpOut = destination + ".tmp.mp4";
@@ -2162,6 +2582,11 @@ void Backend::finishRender(bool ok) {
             saved.sec = 0;
             savePositions();
         }
+        // This profile's loop on disk now shows these clock lines; a
+        // failed refresh before it no longer blocks the next one.
+        m_clockSnapshots[finishedProfileId] = m_pendingClockSnapshot;
+        m_clockRenderedAts[finishedProfileId] = m_pendingClockRenderedAt;
+        m_clockRefreshFailedProfiles.removeAll(finishedProfileId);
         m_renderProfileId.clear();
         if (!m_renderQueue.isEmpty()) {
             // The next profile renders on the same progress bar; nobody
@@ -2215,9 +2640,15 @@ void Backend::startSignage() {
         emit signageFinished(false);
         return;
     }
+    m_clockRefreshFailedProfiles.clear();
+    if (m_pendingClockRefresh)
+        promotePendingLoop(m_pendingClockProfileId);
     // Signage is per profile now: every profile a chosen TV points at
     // needs items, and every stale one renders first — in queue order,
-    // so the TVs come up together with their own loops.
+    // so the TVs come up together with their own loops. A loop rendered
+    // earlier shows an earlier time, so a profile whose clock lines are
+    // due a refresh counts as stale too: render fresh rather than serve
+    // the stale file.
     const QStringList needed = neededProfileIds();
     for (const QString &id : needed) {
         if (profileById(id)->items.isEmpty()) {
@@ -2227,9 +2658,10 @@ void Backend::startSignage() {
         }
     }
     QStringList stale;
+    const QDateTime now = QDateTime::currentDateTime();
     for (const QString &id : needed) {
         const Profile *profile = profileById(id);
-        if (profile->dirty || !QFileInfo::exists(outputPath(id)))
+        if (profile->dirty || !QFileInfo::exists(outputPath(id)) || clockDueNow(id, now))
             stale.append(id);
     }
     if (!stale.isEmpty()) {
@@ -2354,6 +2786,10 @@ void Backend::startCasting(const QStringList &profileIds) {
         probeMime(url, [this, id, url, pending](const QString &mime, const QString &features) {
             if (!m_startingSignage)
                 return;
+            // Remembered per profile: a promoted clock refresh rebuilds
+            // this profile's inner from its own probed MIME/features.
+            m_signageMimes[id] = mime;
+            m_signageFeatures[id] = features;
             m_signageInners.insert(id, setUriInner(url, didlMetadata("Loop", url, mime, features)));
             if (--*pending == 0) {
                 m_startQueue.clear();
@@ -2446,6 +2882,7 @@ void Backend::setAndPlay(const QString &controlUrl, const QString &signageInner,
 }
 
 void Backend::pollSignage() {
+    checkClockRefresh();
     if (!m_signage || m_startingSignage || m_polling)
         return;
     m_polling = true;
@@ -2499,6 +2936,12 @@ void Backend::pollSignage() {
                      if (state == "STOPPED" || state == "NO_MEDIA_PRESENT" || state == "ERROR_OCCURRED") {
                          // Within this session the served file already starts at
                          // the resume offset, so a plain replay continues the loop.
+                         // This replay is also where a staged clock refresh
+                         // for this TV's profile takes over: the TV has
+                         // stopped asking for the old file, so swapping it
+                         // now costs no extra flicker. The promote rebuilds
+                         // this profile's inner under a versioned URL.
+                         promotePendingLoop(tv.profileId);
                          setAndPlay(tv.controlUrl, m_signageInners.value(tv.profileId),
                                   [this, tv, finishOne](bool played, int) {
                              if (!played) {
@@ -2560,6 +3003,7 @@ void Backend::stopSignage() {
     m_signage = false;
     emit signageChanged();
     m_poll->stop();
+    m_clockTimer->stop();
     for (const ActiveTv &tv : active) {
         soapCall(tv.controlUrl, "Stop", "<InstanceID>0</InstanceID>",
                  [this, tv](bool, const QByteArray &, int) {

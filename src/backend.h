@@ -1,6 +1,8 @@
 #pragma once
 
 #include <QByteArray>
+#include <QDateTime>
+#include <QLocale>
 #include <QMap>
 #include <QObject>
 #include <QProcess>
@@ -56,6 +58,7 @@ public:
     void loadPlaylist();
     void retranslate() {
         refreshStatus();
+        checkClockRefresh();
         refreshWatchStatus();
     }
 
@@ -106,7 +109,13 @@ public:
     QString profileServerUrl(const QString &profileId) const;
     double resumePosition() const;
     double resumePositionFor(const QString &profileId) const;
+    bool pendingClockRefresh() const { return m_pendingClockRefresh; }
     Q_INVOKABLE void pollNow() { pollSignage(); }
+    // Starts a background clock refresh when the lines a clock slide (or a
+    // text slide using {time}/{date}/{weekday}) would show now differ from
+    // the ones baked into the playing loop. The poll timer and the aligned
+    // clock timer call this; tests call it directly.
+    Q_INVOKABLE void checkClockRefresh();
     void rendererState(const QUrl &descriptionUrl, const std::function<void(const QString &)> &done);
     void stopRenderer(const QUrl &descriptionUrl, const std::function<void(bool)> &done);
     void fetchDescription(const QUrl &url,
@@ -114,6 +123,10 @@ public:
 
     Q_INVOKABLE void addMedia();
     Q_INVOKABLE void addTextSlide(const QString &title, const QString &text, int duration);
+    // refreshSec 0 means "whenever the formatted lines change" (see
+    // secondsUntilClockChange); a positive value is a minimum spacing.
+    Q_INVOKABLE void addClockSlide(const QString &timeFormat, const QString &dateFormat, int duration,
+                                   int refreshSec);
     Q_INVOKABLE void removeItem(int index);
     Q_INVOKABLE void moveItem(int index, int delta);
     Q_INVOKABLE void setItemDuration(int index, int seconds);
@@ -185,6 +198,25 @@ public:
     static QString secondsToRelTime(double seconds);
     static int upnpErrorCode(const QByteArray &xml);
     static QString lanIpv4();
+    // Pure clock helpers, tested without any device or running ffmpeg. The
+    // locale is passed in so weekday and month names follow the Omarchy
+    // language at render time (QLocale() is that locale in the app).
+    static QString formatClockLine(const QString &format, const QDateTime &when, const QLocale &locale);
+    // The two lines a clock slide draws: first the time (or the date, when
+    // no time format is set), then the date. Both formats empty means the
+    // default time format HH:mm.
+    static QStringList clockSlideLines(const QString &timeFormat, const QString &dateFormat,
+                                       const QDateTime &when, const QLocale &locale);
+    static QString expandClockPlaceholders(const QString &text, const QDateTime &when, const QLocale &locale);
+    static bool containsClockPlaceholder(const QString &text);
+    // True when what the clock would show has changed and the configured
+    // minimum spacing (intervalSec, 0 = whenever it changes) has elapsed.
+    static bool clockRefreshDue(const QStringList &rendered, const QStringList &current,
+                                const QDateTime &renderedAt, const QDateTime &now, int intervalSec);
+    // Seconds from now until the lines for these formats next change, or
+    // -1 when they never do (empty formats, or only quoted literals).
+    static int secondsUntilClockChange(const QString &timeFormat, const QString &dateFormat,
+                                       const QDateTime &now);
 
 signals:
     void itemsChanged();
@@ -206,10 +238,13 @@ signals:
 
 private:
     struct Item {
-        QString kind; // image, video, text
-        QString path; // empty for text
+        QString kind; // image, video, text, clock
+        QString path; // empty for text and clock
         QString title;
         QString text;
+        QString timeFormat; // clock only: Qt format for the big line
+        QString dateFormat; // clock only: Qt format for the small line
+        int refreshSec = 0; // clock and {…} text slides: 0 = on every change
         int duration = 8; // seconds; 0 = whole video
         double probed = 0;
         bool hasAudio = false;
@@ -258,6 +293,10 @@ private:
         bool has = false;
     };
     enum class State { Idle, Scanning, Ready, Working, Rendering, Rendered, Signage, Stopped, Error };
+    // A clock refresh renders to a staged file beside the loop instead of
+    // over it, so the TV keeps playing the old loop undisturbed; the staged
+    // file takes over at the next natural loop replay.
+    enum class RenderMode { Normal, ClockRefresh };
     using ReplyCallback = std::function<void(bool, const QByteArray &, int)>;
 
     void setState(State state, int errorCode = 0, const QString &errorArg = {});
@@ -301,6 +340,16 @@ private:
     void startRender();
     void runNextJob();
     void finishRender(bool ok);
+    bool isDynamicItem(const Item &item) const;
+    QString effectiveTimeFormat(const Item &item) const;
+    QString effectiveDateFormat(const Item &item) const;
+    QStringList dynamicItemLines(const Item &item, const QDateTime &when, const QLocale &locale) const;
+    QStringList clockSnapshotLines(const QString &profileId, const QDateTime &when, const QLocale &locale) const;
+    bool clockDueNow(const QString &profileId, const QDateTime &now) const;
+    void startClockRefresh(const QString &profileId);
+    bool promotePendingLoop(const QString &profileId);
+    void scheduleClockTimer();
+    double itemEffectiveDuration(const Item &item) const;
     void beginSignage();
     void startNextTv();
     void castToTv(int tvIndex);
@@ -319,6 +368,7 @@ private:
     QUdpSocket *m_ssdp = nullptr;
     QTimer *m_ssdpTimer = nullptr;
     QTimer *m_poll = nullptr;
+    QTimer *m_clockTimer = nullptr;
     QProcess *m_process = nullptr;
     QFileSystemWatcher *m_watchWatcher = nullptr;
     QTimer *m_watchTimer = nullptr;
@@ -354,9 +404,11 @@ private:
     QStringList m_foundDescriptions;
     QVector<Tv> m_scanResults;
     bool m_segmentsBuilt = false;
+    int m_segmentsHeight = 0; // resolution the cached segments were built at
 
     bool m_previewAvailable = false;
     bool m_rendering = false;
+    RenderMode m_renderMode = RenderMode::Normal;
     double m_renderProgress = 0;
     QVector<Job> m_jobs;
     int m_jobIndex = 0;
@@ -375,11 +427,27 @@ private:
     QMap<QString, double> m_signageOffsets; // this session's resume offset, per profile
     QMap<QString, QString> m_signageInners; // SetAVTransportURI inner XML, per profile
     QString m_serverUrl;
+    QMap<QString, QString> m_signageMimes; // probed MIME/features per profile, for rebuilds
+    QMap<QString, QString> m_signageFeatures;
+    int m_loopRevision = 0;
     QVector<int> m_startQueue;
     QVector<ActiveTv> m_active;
     int m_startedCount = 0;
     int m_lastCastError = 0;
     bool m_polling = false;
+
+    // What each profile's dynamic items showed when its loop on disk was
+    // rendered, and when. A clock refresh stages a new loop beside the
+    // playing one; it becomes the served loop at the next replay of that
+    // profile (see promotePendingLoop). One refresh is in flight or
+    // staged at a time, so the pending snapshot and profile are single.
+    QMap<QString, QStringList> m_clockSnapshots;
+    QMap<QString, QDateTime> m_clockRenderedAts;
+    QStringList m_pendingClockSnapshot;
+    QDateTime m_pendingClockRenderedAt;
+    bool m_pendingClockRefresh = false;
+    QString m_pendingClockProfileId;
+    QStringList m_clockRefreshFailedProfiles;
 
     int m_resolutionHeight = 720;
     State m_state = State::Idle;

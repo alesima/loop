@@ -38,19 +38,25 @@ const char *usageText =
     "Usage:\n"
     "  loop open                     Open the window (default)\n"
     "  loop check [--json]           Scan for DLNA TVs on this network\n"
-    "  loop render [--json]          Render the saved playlist to a looping MP4\n"
-    "  loop play [--tv <url>] [--watch-folder <path>] [--json]\n"
+    "  loop render [--json]          Render every saved playlist profile to\n"
+    "                                  its own looping MP4\n"
+    "  loop play [--tv <url>] [--profile <name-or-id>]\n"
+    "            [--watch-folder <path>] [--json]\n"
     "                                  Render if needed, then play on the chosen\n"
     "                                  TVs (all found TVs without --tv) and stay\n"
     "                                  running, looping playback, until Ctrl+C.\n"
-    "                                  With --watch-folder, files dropped in\n"
-    "                                  that folder join the playlist (and\n"
-    "                                  removed ones leave it); each change\n"
-    "                                  re-renders and replays the new loop.\n"
-    "                                  Outside the scheduled window it waits\n"
-    "                                  (and plays by itself when the window\n"
-    "                                  opens); Ctrl+C withdraws the intent\n"
-    "                                  to show, until the next Start\n"
+    "                                  Each TV shows the profile assigned to it\n"
+    "                                  in the window; with --profile only the\n"
+    "                                  TVs assigned to that profile play (and\n"
+    "                                  --tv is assigned to it). With\n"
+    "                                  --watch-folder, files dropped in that\n"
+    "                                  folder join the current profile's\n"
+    "                                  playlist (and removed ones leave it);\n"
+    "                                  each change re-renders and replays the\n"
+    "                                  new loop. Outside the scheduled window\n"
+    "                                  it waits (and plays by itself when the\n"
+    "                                  window opens); Ctrl+C withdraws the\n"
+    "                                  intent to show, until the next Start\n"
     "  loop stop [--tv <url>] [--json]\n"
     "                                  Stop signage (on one TV with --tv,\n"
     "                                  on every found TV without) and withdraw\n"
@@ -150,13 +156,38 @@ int runCli(Backend &backend, const QStringList &args) {
         return waitUntil([&] { return !backend.scanning(); }, timeoutMs) && !backend.tvs().isEmpty();
     };
 
+    // A profile by the name shown in the window or by its stable id.
+    auto resolveProfile = [&](const QString &value) -> QString {
+        const QString wanted = value.trimmed();
+        if (wanted.isEmpty())
+            return {};
+        for (const QVariant &entry : backend.profiles()) {
+            const QVariantMap profile = entry.toMap();
+            if (profile.value("id").toString() == wanted || profile.value("name").toString() == wanted)
+                return profile.value("id").toString();
+        }
+        return {};
+    };
+
+    auto profileNameFor = [&](const QString &profileId) -> QString {
+        for (const QVariant &entry : backend.profiles()) {
+            const QVariantMap profile = entry.toMap();
+            if (profile.value("id").toString() == profileId)
+                return profile.value("name").toString();
+        }
+        return {};
+    };
+
     if (command == "check") {
+        backend.loadTvProfileAssignments();
         const bool found = scanTvs();
         QJsonArray list;
         for (const QVariant &value : backend.tvs()) {
             const QVariantMap tv = value.toMap();
             list.append(QJsonObject{{"name", tv.value("name").toString()},
                                     {"model", tv.value("model").toString()},
+                                    {"profileId", tv.value("profileId").toString()},
+                                    {"profileName", tv.value("profileName").toString()},
                                     {"descriptionUrl", tv.value("descriptionUrl").toString()}});
         }
         if (json) {
@@ -177,15 +208,34 @@ int runCli(Backend &backend, const QStringList &args) {
         bool ok = false;
         bool done = false;
         const QMetaObject::Connection connection = QObject::connect(
-            &backend, &Backend::renderFinished, &backend, [&, &ok](bool result) { ok = result; done = true; });
-        backend.render();
+            &backend, &Backend::renderFinished, &backend, [&](bool result) { ok = result; done = true; });
+        backend.renderAll();
         const bool arrived = waitUntil([&] { return done; }, 900000);
         QObject::disconnect(connection);
+        QJsonArray rendered;
+        for (const QVariant &value : backend.profiles()) {
+            const QVariantMap profile = value.toMap();
+            if (profile.value("items").toInt() == 0)
+                continue; // renderAll() renders only profiles with items
+            rendered.append(QJsonObject{{"id", profile.value("id").toString()},
+                                        {"name", profile.value("name").toString()},
+                                        {"path", backend.profileOutputPath(profile.value("id").toString())}});
+        }
         if (json)
-            printJson({{"ok", arrived && ok}, {"path", backend.renderedPath()}, {"items", backend.items().size()}});
-        else if (arrived && ok)
-            std::printf("Rendered %s (%d items)\n", qPrintable(backend.renderedPath()), backend.items().size());
-        else
+            printJson({{"ok", arrived && ok},
+                       {"path", backend.renderedPath()},
+                       {"items", backend.items().size()},
+                       {"profiles", rendered}});
+        else if (arrived && ok) {
+            for (const QVariant &value : backend.profiles()) {
+                const QVariantMap profile = value.toMap();
+                if (profile.value("items").toInt() == 0)
+                    continue;
+                std::printf("Rendered %s (%s)\n",
+                            qPrintable(backend.profileOutputPath(profile.value("id").toString())),
+                            qPrintable(profile.value("name").toString()));
+            }
+        } else
             std::fprintf(stderr, "%s\n", qPrintable(backend.statusText()));
         return arrived && ok ? 0 : 1;
     }
@@ -201,6 +251,12 @@ int runCli(Backend &backend, const QStringList &args) {
         const QString watchOption = flagValue(args, "--watch-folder");
         if (!watchOption.isEmpty())
             backend.setWatchFolder(watchOption);
+        const QString profileOption = flagValue(args, "--profile");
+        const QString wantedProfile = resolveProfile(profileOption);
+        if (!profileOption.isEmpty() && wantedProfile.isEmpty()) {
+            std::fprintf(stderr, "No saved profile named %s.\n", qPrintable(profileOption));
+            return 1;
+        }
         // Staying alive is the job: the poll timer replays the loop on
         // each TV when it ends, and the schedule timer starts and stops
         // playback at the window's edges, both only while this runs.
@@ -211,6 +267,8 @@ int runCli(Backend &backend, const QStringList &args) {
         };
         if (!tvOption.isEmpty()) {
             backend.setTvDescriptionUrl(tvOption);
+            if (!wantedProfile.isEmpty())
+                backend.setTvProfile(0, wantedProfile);
         } else if (!scanTvs()) {
             if (backend.scheduleEnabled() && !backend.scheduleActiveNow()) {
                 // Nothing to show yet and no window to show it in: wait
@@ -224,12 +282,24 @@ int runCli(Backend &backend, const QStringList &args) {
             }
             std::fprintf(stderr, "No DLNA TV found on this network.\n");
             return 1;
+        } else if (!wantedProfile.isEmpty()) {
+            int matched = 0;
+            const QVariantList found = backend.tvs();
+            for (int i = 0; i < found.size(); ++i) {
+                const bool onProfile = found.at(i).toMap().value("profileId").toString() == wantedProfile;
+                backend.setTvChosen(i, onProfile);
+                matched += onProfile ? 1 : 0;
+            }
+            if (matched == 0) {
+                std::fprintf(stderr, "No found TV is assigned to profile %s.\n", qPrintable(profileOption));
+                return 1;
+            }
         }
         bool ok = false;
         bool done = false;
         const QMetaObject::Connection connection =
             QObject::connect(&backend, &Backend::signageFinished, &backend,
-                             [&, &ok](bool result) { ok = result; done = true; });
+                             [&](bool result) { ok = result; done = true; });
         backend.startSignage();
         const bool arrived = waitUntil([&] { return done || stopRequested != 0; },
                                        timeoutSeconds > 0 ? timeoutMs : 900000);
@@ -273,7 +343,7 @@ int runCli(Backend &backend, const QStringList &args) {
         auto stopOne = [&](const QString &descriptionUrl) {
             bool done = false;
             bool ok = false;
-            backend.stopRenderer(QUrl(descriptionUrl), [&, &ok](bool result) { ok = result; done = true; });
+            backend.stopRenderer(QUrl(descriptionUrl), [&](bool result) { ok = result; done = true; });
             waitUntil([&] { return done; }, 60000);
             ++attempted;
             if (ok)
@@ -295,25 +365,33 @@ int runCli(Backend &backend, const QStringList &args) {
     }
 
     if (command == "status") {
+        backend.loadTvProfileAssignments();
         QJsonArray list;
         int queried = 0;
         auto queryOne = [&](const QVariantMap &tv) {
             QString state;
             bool done = false;
             backend.rendererState(QUrl(tv.value("descriptionUrl").toString()),
-                                  [&, &state](const QString &result) { state = result; done = true; });
+                                  [&](const QString &result) { state = result; done = true; });
             if (waitUntil([&] { return done; }, 30000)) {
                 ++queried;
+                const QString profileId = tv.value("profileId").toString();
                 list.append(QJsonObject{{"name", tv.value("name").toString()},
                                         {"model", tv.value("model").toString()},
+                                        {"profileId", profileId},
+                                        {"profileName", profileNameFor(profileId)},
                                         {"state", state}});
                 if (!json)
-                    std::printf("%s (%s): %s\n", qPrintable(tv.value("name").toString()),
-                                qPrintable(tv.value("model").toString()), qPrintable(state));
+                    std::printf("%s (%s) [%s]: %s\n", qPrintable(tv.value("name").toString()),
+                                qPrintable(tv.value("model").toString()),
+                                qPrintable(profileNameFor(profileId)), qPrintable(state));
             }
         };
         if (!tvOption.isEmpty()) {
-            queryOne(QVariantMap{{"name", ""}, {"model", ""}, {"descriptionUrl", tvOption}});
+            queryOne(QVariantMap{{"name", ""},
+                                 {"model", ""},
+                                 {"profileId", backend.profileIdForTv(tvOption)},
+                                 {"descriptionUrl", tvOption}});
         } else {
             if (!scanTvs())
                 return 1;

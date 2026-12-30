@@ -40,6 +40,7 @@ class Backend : public QObject {
     Q_PROPERTY(int resolutionHeight READ resolutionHeight WRITE setResolutionHeight NOTIFY resolutionChanged)
     Q_PROPERTY(double fadeSeconds READ fadeSeconds WRITE setFadeSeconds NOTIFY settingsChanged)
     Q_PROPERTY(bool kenBurns READ kenBurns WRITE setKenBurns NOTIFY settingsChanged)
+    Q_PROPERTY(bool splitLayout READ splitLayout WRITE setSplitLayout NOTIFY settingsChanged)
     Q_PROPERTY(QString statusText READ statusText NOTIFY statusChanged)
     Q_PROPERTY(QString watchFolder READ watchFolder NOTIFY watchFolderChanged)
     Q_PROPERTY(bool watchFolderEnabled READ watchFolderEnabled WRITE setWatchFolderEnabled NOTIFY watchFolderChanged)
@@ -79,6 +80,8 @@ public:
     void setFadeSeconds(double seconds);
     bool kenBurns() const;
     void setKenBurns(bool enabled);
+    bool splitLayout() const;
+    void setSplitLayout(bool enabled);
     QString statusText() const { return m_statusText; }
     QString watchFolder() const;
     bool watchFolderEnabled() const;
@@ -134,6 +137,9 @@ public:
     Q_INVOKABLE void moveItem(int index, int delta);
     Q_INVOKABLE void setItemDuration(int index, int seconds);
     Q_INVOKABLE void setItemKenBurns(int index, bool enabled);
+    // Text and clock slides only: zone "side" puts the slide in the split
+    // layout's lateral strip instead of the main sequence.
+    Q_INVOKABLE void setItemSide(int index, bool side);
     Q_INVOKABLE void setItemKenBurnsDirection(int index, const QString &direction);
     Q_INVOKABLE void cycleItemKenBurnsDirection(int index);
     Q_INVOKABLE void scan();
@@ -194,6 +200,20 @@ public:
     static QStringList textSegmentArgs(const QString &out, const QString &titleFile, const QString &bodyFile,
                                        const QString &boldFont, const QString &regularFont, int duration, int w,
                                        int h);
+    // Split geometry and pairing, tested through the filter graphs below:
+    // main takes the left two thirds (even widths, for yuv420p), side the
+    // rest; the k-th main pairs with the k-th side, the last side stays
+    // once they run out, and -1 means no side item at all.
+    static int splitMainWidth(int w);
+    static int splitSideWidth(int w);
+    static int splitSideItemIndex(int mainIndex, int sideCount);
+    // The side strip with no slide in it: the text slides' own dark
+    // background, so the split frame still reads as framed.
+    static QStringList sideBlankSegmentArgs(const QString &out, int duration, int w, int h);
+    // One composite segment (hstack, main's audio), trimmed to the main
+    // item's duration so the strip lasts exactly as long as its item.
+    static QStringList splitCompositeArgs(const QString &mainSegment, const QString &sideSegment,
+                                          const QString &out, double duration, int mainWidth, int sideWidth, int h);
     static QString concatListText(const QStringList &segments);
     static QStringList rotationArgs(const QString &loopPath, const QString &outPath, double offsetSec);
     // Whether a path names a supported background-track audio file. Kept
@@ -283,6 +303,7 @@ private:
         bool hasAudio = false;
         bool kenBurns = true; // images only: this photo drifts when the playlist allows it
         QString kenBurnsDirection = "in"; // in, out, left, or right
+        QString zone = "main"; // main, or side (text/clock in the split layout's strip)
         bool fromWatch = false; // the watch folder owns this item: its removal leaves the playlist
     };
     // One named playlist: its items and its own render settings (transition,
@@ -295,6 +316,7 @@ private:
         QVector<Item> items;
         double fadeSeconds = 1.0; // playlist transition; 0 = hard cut, the old concat path
         bool kenBurns = true;
+        bool splitLayout = false; // false = full frame, the original render; true = main + side strip
         QString watchFolder;
         bool watchFolderEnabled = false;
         QString backgroundTrack; // audio file mixed over the loop; empty = none
@@ -392,6 +414,10 @@ private:
     void runNextJob();
     void finishRender(bool ok);
     bool isDynamicItem(const Item &item) const;
+    bool isSideItem(const Item &item) const;
+    QStringList segmentArgsForItem(const Profile *profile, const Item &item, const QString &out, int textDuration,
+                                   int w, int h, const QString &textStem, const QDateTime &when,
+                                   const QLocale &locale);
     QString effectiveTimeFormat(const Item &item) const;
     QString effectiveDateFormat(const Item &item) const;
     QStringList dynamicItemLines(const Item &item, const QDateTime &when, const QLocale &locale) const;

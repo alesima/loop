@@ -91,6 +91,12 @@ Backend::Backend(FilePicker *picker, const QString &appDataDir, QObject *parent)
     m_poll = new QTimer(this);
     m_poll->setInterval(5000);
     connect(m_poll, &QTimer::timeout, this, [this] { pollSignage(); });
+    // The showing window is checked against the clock, not an event anyone
+    // sends: a few seconds of latency at a boundary is invisible on a TV.
+    m_scheduleTimer = new QTimer(this);
+    m_scheduleTimer->setInterval(5000);
+    connect(m_scheduleTimer, &QTimer::timeout, this, [this] { evaluateSchedule(); });
+    m_scheduleTimer->start();
     m_clockTimer = new QTimer(this);
     m_clockTimer->setSingleShot(true);
     connect(m_clockTimer, &QTimer::timeout, this, [this] { checkClockRefresh(); });
@@ -214,11 +220,16 @@ void Backend::start() {
 // --- state and status -------------------------------------------------------
 
 void Backend::setState(State state, int errorCode, const QString &errorArg) {
+    const State previous = m_state;
     m_state = state;
     m_errorCode = errorCode;
     m_errorArg = errorArg;
     refreshStatus();
     updatePollTimer();
+    // waitingForSchedule reads the state, so crossing into or out of it is
+    // a schedule change as far as QML is concerned.
+    if ((previous == State::Waiting) != (state == State::Waiting))
+        emit scheduleChanged();
 }
 
 void Backend::refreshStatus() {
@@ -246,6 +257,9 @@ void Backend::refreshStatus() {
         break;
     case State::Signage:
         text = tr("Signage playing.");
+        break;
+    case State::Waiting:
+        text = tr("Waiting for the scheduled time.");
         break;
     case State::Stopped:
         text = tr("Stopped.");
@@ -448,6 +462,301 @@ QString Backend::cacheDir() const {
     return appDir() + "/render";
 }
 
+QString Backend::settingsPath() const {
+    return appDir() + "/settings.json";
+}
+
+// The schedule and the wanted-signage flag live beside the playlist, in
+// their own file: `loop play` under systemd, the window, and `loop stop`
+// are separate processes that must agree on the intent, and each of them
+// saves atomically what the others then read.
+void Backend::loadSettings() {
+    m_schedule = Schedule{};
+    m_wantSignage = false;
+    m_settingsMtime = 0;
+    QFile file(settingsPath());
+    if (file.open(QIODevice::ReadOnly)) {
+        m_settingsMtime = QFileInfo(file).lastModified().toMSecsSinceEpoch();
+        const QJsonObject root = QJsonDocument::fromJson(file.readAll()).object();
+        const QJsonObject schedule = root.value("schedule").toObject();
+        m_schedule.enabled = schedule.value("enabled").toBool();
+        m_schedule.startMin = qBound(0, schedule.value("startMin").toInt(m_schedule.startMin), 1439);
+        m_schedule.endMin = qBound(0, schedule.value("endMin").toInt(m_schedule.endMin), 1439);
+        const QJsonArray days = schedule.value("days").toArray();
+        for (int i = 0; i < 7 && i < days.size(); ++i)
+            m_schedule.days[i] = days.at(i).toBool();
+        m_wantSignage = root.value("wantSignage").toBool();
+    }
+    m_scheduleActiveNow = isWithinSchedule(m_schedule, QDateTime::currentDateTime());
+    emit scheduleChanged();
+}
+
+void Backend::saveSettings() {
+    QDir().mkpath(appDir());
+    QJsonArray days;
+    for (bool day : m_schedule.days)
+        days.append(day);
+    const QJsonObject root{{"schedule",
+                            QJsonObject{{"enabled", m_schedule.enabled},
+                                        {"startMin", m_schedule.startMin},
+                                        {"endMin", m_schedule.endMin},
+                                        {"days", days}}},
+                           {"wantSignage", m_wantSignage}};
+    const QString path = settingsPath();
+    QSaveFile file(path);
+    file.setDirectWriteFallback(false);
+    if (!file.open(QIODevice::WriteOnly))
+        return;
+    file.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
+    if (file.commit())
+        m_settingsMtime = QFileInfo(path).lastModified().toMSecsSinceEpoch();
+}
+
+bool Backend::reloadSettingsIfChanged() {
+    const QFileInfo info(settingsPath());
+    const qint64 mtime = info.exists() ? info.lastModified().toMSecsSinceEpoch() : 0;
+    if (mtime == m_settingsMtime)
+        return false;
+    loadSettings();
+    return true;
+}
+
+void Backend::setSignageWanted(bool wanted) {
+    if (wanted == m_wantSignage)
+        return;
+    m_wantSignage = wanted;
+    saveSettings();
+    emit scheduleChanged();
+}
+
+void Backend::setScheduleEnabled(bool enabled) {
+    if (enabled == m_schedule.enabled)
+        return;
+    m_schedule.enabled = enabled;
+    saveSettings();
+    emit scheduleChanged();
+    evaluateSchedule();
+}
+
+void Backend::setScheduleStartHour(int hour) {
+    const int minutes = qBound(0, hour, 23) * 60 + (m_schedule.startMin % 60);
+    if (minutes == m_schedule.startMin)
+        return;
+    m_schedule.startMin = minutes;
+    saveSettings();
+    emit scheduleChanged();
+    evaluateSchedule();
+}
+
+void Backend::setScheduleStartMinute(int minute) {
+    const int minutes = (m_schedule.startMin / 60) * 60 + qBound(0, minute, 59);
+    if (minutes == m_schedule.startMin)
+        return;
+    m_schedule.startMin = minutes;
+    saveSettings();
+    emit scheduleChanged();
+    evaluateSchedule();
+}
+
+void Backend::setScheduleEndHour(int hour) {
+    const int minutes = qBound(0, hour, 23) * 60 + (m_schedule.endMin % 60);
+    if (minutes == m_schedule.endMin)
+        return;
+    m_schedule.endMin = minutes;
+    saveSettings();
+    emit scheduleChanged();
+    evaluateSchedule();
+}
+
+void Backend::setScheduleEndMinute(int minute) {
+    const int minutes = (m_schedule.endMin / 60) * 60 + qBound(0, minute, 59);
+    if (minutes == m_schedule.endMin)
+        return;
+    m_schedule.endMin = minutes;
+    saveSettings();
+    emit scheduleChanged();
+    evaluateSchedule();
+}
+
+QVariantList Backend::scheduleDays() const {
+    QVariantList days;
+    for (bool day : m_schedule.days)
+        days.append(day);
+    return days;
+}
+
+void Backend::setScheduleDay(int index, bool enabled) {
+    if (index < 0 || index > 6 || m_schedule.days[index] == enabled)
+        return;
+    m_schedule.days[index] = enabled;
+    saveSettings();
+    emit scheduleChanged();
+    evaluateSchedule();
+}
+
+bool Backend::isWithinSchedule(const Schedule &schedule, const QDateTime &when) {
+    if (!schedule.enabled)
+        return true;
+    const int minutes = when.time().hour() * 60 + when.time().minute();
+    const int today = when.date().dayOfWeek() - 1; // Monday = 0
+    if (schedule.startMin == schedule.endMin)
+        return schedule.days[today];
+    if (schedule.startMin < schedule.endMin)
+        return schedule.days[today] && minutes >= schedule.startMin && minutes < schedule.endMin;
+    // Overnight: past midnight belongs to the day the window opened on,
+    // which is yesterday — and on a Monday that is last week's Sunday.
+    return (schedule.days[today] && minutes >= schedule.startMin)
+           || (schedule.days[(today + 6) % 7] && minutes < schedule.endMin);
+}
+
+void Backend::evaluateSchedule() {
+    // Another Loop process (the service, the window, `loop stop`) owns the
+    // same intent file: take its word over ours before deciding anything.
+    reloadSettingsIfChanged();
+    const bool active = isWithinSchedule(m_schedule, QDateTime::currentDateTime());
+    if (active != m_scheduleActiveNow) {
+        m_scheduleActiveNow = active;
+        emit scheduleChanged();
+    }
+    if (!m_wantSignage) {
+        // The intent was withdrawn elsewhere (a deliberate stop): end any
+        // playback we are hosting, forgetting the position like a stop
+        // pressed here would, and leave Waiting behind.
+        if (m_signage) {
+            stopPlayback(true);
+            setState(State::Stopped);
+        } else if (m_state == State::Waiting) {
+            setState(State::Stopped);
+        }
+        return;
+    }
+    if (!active) {
+        if (m_signage) {
+            stopPlayback();
+            setState(State::Waiting);
+        } else if (!m_rendering && !m_startingSignage && m_state != State::Waiting) {
+            setState(State::Waiting);
+        }
+        return;
+    }
+    if (m_signage || m_startingSignage || m_rendering)
+        return;
+    // Nothing to show means no scan and no start: with chosen TVs known
+    // that is every profile they point at being empty (startSignage would
+    // fail -5 on any empty one, so the window opens only when all of
+    // them have items); with none known yet, no profile having items.
+    const QStringList needed = neededProfileIds();
+    bool showable = false;
+    if (!needed.isEmpty()) {
+        showable = true;
+        for (const QString &id : needed) {
+            const Profile *profile = profileById(id);
+            if (!profile || profile->items.isEmpty())
+                showable = false;
+        }
+    } else {
+        for (const Profile &profile : m_profiles) {
+            if (!profile.items.isEmpty())
+                showable = true;
+        }
+    }
+    if (!showable)
+        return;
+    if (chosenCount() == 0) {
+        // The TV was off when the window opened: keep looking, so it
+        // joins the showing on its own when it powers up.
+        if (!m_scanning)
+            scan();
+        return;
+    }
+    startSignage();
+}
+
+QString Backend::serviceUnitPath(const QString &configHome) {
+    return configHome + "/systemd/user/loop.service";
+}
+
+QString Backend::serviceUnitContents(const QString &executablePath) {
+    // The same unit the repository ships in share/loop.service, with the
+    // binary that is running right now as the thing to run: a build under
+    // ~/.local and a packaged /usr/bin/loop both start the loop they came
+    // with. Restart=on-failure brings `loop play` back after a crash —
+    // including kill -9, where the saved position resumes the showing.
+    return "[Unit]\n"
+           "Description=Loop digital signage\n"
+           "After=network-online.target\n"
+           "Wants=network-online.target\n"
+           "\n"
+           "[Service]\n"
+           "Type=simple\n"
+           "ExecStart=" + executablePath + " play\n"
+           "Restart=on-failure\n"
+           "RestartSec=5\n"
+           "\n"
+           "[Install]\n"
+           "WantedBy=default.target\n";
+}
+
+namespace {
+
+bool runSystemctl(const QString &systemctl, const QStringList &args, QString *output) {
+    if (systemctl.isEmpty())
+        return false;
+    QProcess process;
+    process.setProgram(systemctl);
+    process.setArguments(args);
+    process.start();
+    if (!process.waitForFinished(60000))
+        return false;
+    if (output)
+        *output = QString::fromUtf8(process.readAllStandardOutput()).trimmed();
+    return process.exitStatus() == QProcess::NormalExit && process.exitCode() == 0;
+}
+
+} // namespace
+
+bool Backend::installServiceUnit(const QString &configHome, const QString &executablePath,
+                                 const QString &systemctl, QString *error) {
+    const QString unitPath = serviceUnitPath(configHome);
+    const QString directory = QFileInfo(unitPath).absolutePath();
+    QFile unit(unitPath);
+    if (!QDir().mkpath(directory) || !unit.open(QIODevice::WriteOnly)
+        || unit.write(serviceUnitContents(executablePath).toUtf8()) < 0) {
+        if (error)
+            *error = directory;
+        return false;
+    }
+    unit.close();
+    return runSystemctl(systemctl, {"--user", "daemon-reload"}, nullptr)
+           && runSystemctl(systemctl, {"--user", "enable", "--now", "loop.service"}, nullptr);
+}
+
+bool Backend::uninstallServiceUnit(const QString &configHome, const QString &systemctl, QString *error) {
+    // Disabling a service that was never installed is not an error worth
+    // reporting: the file going away is the uninstall.
+    runSystemctl(systemctl, {"--user", "disable", "--now", "loop.service"}, nullptr);
+    const QString unitPath = serviceUnitPath(configHome);
+    if (QFileInfo::exists(unitPath) && !QFile::remove(unitPath)) {
+        if (error)
+            *error = unitPath;
+        return false;
+    }
+    return runSystemctl(systemctl, {"--user", "daemon-reload"}, nullptr);
+}
+
+Backend::ServiceInfo Backend::serviceStatus(const QString &configHome, const QString &systemctl) {
+    ServiceInfo info;
+    info.unitPath = serviceUnitPath(configHome);
+    info.installed = QFileInfo::exists(info.unitPath);
+    QString output;
+    info.enabled = runSystemctl(systemctl, {"--user", "is-enabled", "loop.service"}, &output)
+                   && output == "enabled";
+    output.clear();
+    info.active = runSystemctl(systemctl, {"--user", "is-active", "loop.service"}, &output)
+                  && output == "active";
+    return info;
+}
+
 Backend::Profile *Backend::currentProfile() {
     return profileById(m_currentProfileId);
 }
@@ -645,6 +954,7 @@ QString Backend::profileIdForTv(const QString &descriptionUrl) const {
 }
 
 void Backend::loadPlaylist() {
+    loadSettings();
     QDir().mkpath(appDir());
     m_profiles.clear();
     m_tvProfiles.clear();
@@ -2576,6 +2886,23 @@ void Backend::finishScan() {
     if (!m_signage && !m_rendering)
         setState(State::Ready);
     emit scanFinished();
+    // A scan that ends inside the window with signage wanted is the moment
+    // the showing starts: the evaluator's next tick would also get there,
+    // but the TV has just answered, so there is no reason to wait for it.
+    // Every profile a chosen TV points at must have items, as in
+    // evaluateSchedule(), so startSignage's per-profile -5 cannot fire here.
+    bool everyNeededHasItems = chosenCount() > 0;
+    for (const QString &id : neededProfileIds()) {
+        const Profile *profile = profileById(id);
+        if (!profile || profile->items.isEmpty())
+            everyNeededHasItems = false;
+    }
+    if (m_wantSignage && !m_signage && !m_rendering && everyNeededHasItems
+        && isWithinSchedule(m_schedule, QDateTime::currentDateTime()))
+        startSignage();
+    else if (m_wantSignage && !m_signage && !m_rendering
+             && !isWithinSchedule(m_schedule, QDateTime::currentDateTime()))
+        setState(State::Waiting);
 }
 
 void Backend::probeHosts() {
@@ -2980,6 +3307,20 @@ void Backend::finishRender(bool ok) {
 void Backend::startSignage() {
     if (m_signage || m_startingSignage || m_rendering)
         return;
+    // Starting is the intent, and it is persisted: a service that restarts
+    // this process, or a window opened later, resumes the same showing.
+    // Only a deliberate stop withdraws it (stopSignage).
+    setSignageWanted(true);
+    m_scheduleActiveNow = isWithinSchedule(m_schedule, QDateTime::currentDateTime());
+    if (m_schedule.enabled && !m_scheduleActiveNow) {
+        emit scheduleChanged();
+        setState(State::Waiting);
+        emit signageFinished(false);
+        return;
+    }
+    // No playlist-wide empty check here any more: every profile a chosen
+    // TV points at must have items, which the per-profile check below
+    // enforces with the same -5 error.
     if (chosenCount() == 0) {
         setState(State::Error, -7);
         emit signageFinished(false);
@@ -3021,6 +3362,19 @@ void Backend::startSignage() {
 }
 
 void Backend::beginSignage() {
+    // A render that finishes after the window closed must not put the
+    // loop back on the TVs: the evaluator starts it again at the next
+    // window, from the file this render just produced.
+    if (m_schedule.enabled && !isWithinSchedule(m_schedule, QDateTime::currentDateTime())) {
+        m_startingSignage = false;
+        m_scheduleActiveNow = false;
+        emit scheduleChanged();
+        if (m_wantSignage) {
+            setState(State::Waiting);
+            emit signageFinished(false);
+        }
+        return;
+    }
     m_startingSignage = true;
     m_lastCastError = 0;
     const QStringList needed = neededProfileIds();
@@ -3242,6 +3596,15 @@ void Backend::pollSignage() {
     checkClockRefresh();
     if (!m_signage || m_startingSignage || m_polling)
         return;
+    // A deliberate stop in another process (`loop stop`, the window while
+    // the service hosts) withdraws the intent on disk. Hearing it here,
+    // before the watchdog can replay a TV the stop just silenced, is what
+    // makes that stop stick.
+    if (reloadSettingsIfChanged() && !m_wantSignage) {
+        stopPlayback(true);
+        setState(State::Stopped);
+        return;
+    }
     m_polling = true;
     auto pending = std::make_shared<int>(0);
     const QVector<ActiveTv> snapshot = m_active;
@@ -3324,43 +3687,7 @@ void Backend::pollSignage() {
         m_polling = false;
 }
 
-void Backend::stopSignage() {
-    m_signageAfterRender = false;
-    m_watchRefreshAfterRender = false;
-    m_startingSignage = false;
-    const QVector<ActiveTv> active = m_active;
-    // A deliberate stop restarts from the top next time; only a failure
-    // (this process dying, the TV dropping) keeps the saved position.
-    // Every profile that was showing forgets its position, so each one
-    // restarts at its own top independently of the others.
-    QStringList stoppedProfiles;
-    for (const ActiveTv &tv : active) {
-        if (!stoppedProfiles.contains(tv.profileId))
-            stoppedProfiles.append(tv.profileId);
-    }
-    for (const QString &id : m_signageOffsets.keys()) {
-        if (!stoppedProfiles.contains(id))
-            stoppedProfiles.append(id);
-    }
-    bool cleared = false;
-    for (const QString &id : stoppedProfiles) {
-        SavedPosition &saved = m_positions[id];
-        if (saved.has) {
-            saved.has = false;
-            saved.sec = 0;
-            cleared = true;
-        }
-    }
-    if (cleared)
-        savePositions();
-    m_signageOffsets.clear();
-    m_signageInners.clear();
-    m_active.clear();
-    const bool wasSignage = m_signage;
-    m_signage = false;
-    emit signageChanged();
-    m_poll->stop();
-    m_clockTimer->stop();
+void Backend::sendStopToActive(const QVector<ActiveTv> &active) {
     for (const ActiveTv &tv : active) {
         soapCall(tv.controlUrl, "Stop", "<InstanceID>0</InstanceID>",
                  [this, tv](bool, const QByteArray &, int) {
@@ -3374,10 +3701,69 @@ void Backend::stopSignage() {
                               });
                  });
     }
+}
+
+void Backend::stopPlayback(bool forgetPosition) {
+    m_startingSignage = false;
+    const QVector<ActiveTv> active = m_active;
+    if (forgetPosition) {
+        // A deliberate stop restarts from the top next time; only a
+        // failure (this process dying, the TV dropping) keeps the saved
+        // position. Every profile that was showing forgets its position
+        // — the profiles on the active TVs plus any profile with a
+        // session offset — so each restarts at its own top independently.
+        QStringList stoppedProfiles;
+        for (const ActiveTv &tv : active) {
+            if (!stoppedProfiles.contains(tv.profileId))
+                stoppedProfiles.append(tv.profileId);
+        }
+        for (const QString &id : m_signageOffsets.keys()) {
+            if (!stoppedProfiles.contains(id))
+                stoppedProfiles.append(id);
+        }
+        bool cleared = false;
+        for (const QString &id : stoppedProfiles) {
+            SavedPosition &saved = m_positions[id];
+            if (saved.has) {
+                saved.has = false;
+                saved.sec = 0;
+                cleared = true;
+            }
+        }
+        if (cleared)
+            savePositions();
+    }
+    // Rebuilt from the saved positions by the next beginSignage(), so
+    // neither a deliberate stop nor a schedule end leaves stale inners
+    // or offsets behind for a later replay to reuse.
+    m_signageOffsets.clear();
+    m_signageInners.clear();
+    m_active.clear();
+    m_signage = false;
+    emit signageChanged();
+    m_poll->stop();
+    // Master's stopSignage stopped the clock timer here too; stopPlayback
+    // is that stop's shared preamble now (schedule end and deliberate stop
+    // both land here), so the clock check must not outlive either.
+    m_clockTimer->stop();
+    sendStopToActive(active);
     m_server->stop();
     m_serverUrl.clear();
     emit serverChanged();
-    if (wasSignage)
+}
+
+void Backend::stopSignage() {
+    // A deliberate stop withdraws the intent until the next Start, in this
+    // process and on disk for any other Loop process hosting the showing.
+    setSignageWanted(false);
+    m_signageAfterRender = false;
+    m_watchRefreshAfterRender = false;
+    // A deliberate stop restarts from the top next time; only a failure
+    // (this process dying, the TV dropping) keeps the saved position.
+    const bool wasSignage = m_signage;
+    const bool wasWaiting = m_state == State::Waiting;
+    stopPlayback(true);
+    if (wasSignage || wasWaiting)
         setState(State::Stopped);
     emit signageFinished(true);
 }

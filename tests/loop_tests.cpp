@@ -507,6 +507,197 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(!backend.signageActive(), 10000);
     }
 
+    void scheduleWindowCoversWeekdaysOvernightAndWeekWrap() {
+        // January 2024 starts on a Monday: the 1st is Monday, the 5th
+        // Friday, the 6th Saturday, the 7th Sunday, the 8th Monday again.
+        auto at = [](int day, int hour, int minute) {
+            return QDateTime(QDate(2024, 1, day), QTime(hour, minute));
+        };
+
+        // No schedule at all: always inside, whatever the clock says.
+        QVERIFY(Backend::isWithinSchedule(Backend::Schedule{}, at(6, 3, 0)));
+
+        // A weekday window: the start minute is in, the end minute is out.
+        Backend::Schedule weekday;
+        weekday.enabled = true;
+        QVERIFY(Backend::isWithinSchedule(weekday, at(1, 8, 0)));
+        QVERIFY(Backend::isWithinSchedule(weekday, at(1, 17, 59)));
+        QVERIFY(!Backend::isWithinSchedule(weekday, at(1, 7, 59)));
+        QVERIFY(!Backend::isWithinSchedule(weekday, at(1, 18, 0)));
+        QVERIFY(!Backend::isWithinSchedule(weekday, at(6, 12, 0)));
+
+        // Overnight, opened on Friday: after midnight is still Friday's
+        // window, and Saturday night is nobody's.
+        Backend::Schedule overnight;
+        overnight.enabled = true;
+        overnight.startMin = 22 * 60;
+        overnight.endMin = 2 * 60;
+        for (bool &day : overnight.days)
+            day = false;
+        overnight.days[4] = true; // Friday
+        QVERIFY(!Backend::isWithinSchedule(overnight, at(5, 21, 59)));
+        QVERIFY(Backend::isWithinSchedule(overnight, at(5, 22, 0)));
+        QVERIFY(Backend::isWithinSchedule(overnight, at(6, 1, 30)));
+        QVERIFY(!Backend::isWithinSchedule(overnight, at(6, 2, 0)));
+        QVERIFY(!Backend::isWithinSchedule(overnight, at(6, 23, 0)));
+        QVERIFY(!Backend::isWithinSchedule(overnight, at(4, 23, 0)));
+
+        // The week wraps: a window opened on Sunday is still open in the
+        // small hours of Monday, and Monday's own night is shut.
+        Backend::Schedule weekWrap = overnight;
+        for (bool &day : weekWrap.days)
+            day = false;
+        weekWrap.days[6] = true; // Sunday
+        QVERIFY(Backend::isWithinSchedule(weekWrap, at(7, 23, 0)));
+        QVERIFY(Backend::isWithinSchedule(weekWrap, at(8, 1, 0)));
+        QVERIFY(!Backend::isWithinSchedule(weekWrap, at(8, 23, 0)));
+        QVERIFY(!Backend::isWithinSchedule(weekWrap, at(9, 1, 0)));
+
+        // Equal start and end is the whole of each listed day.
+        Backend::Schedule fullDay;
+        fullDay.enabled = true;
+        fullDay.startMin = fullDay.endMin = 8 * 60;
+        for (bool &day : fullDay.days)
+            day = false;
+        fullDay.days[2] = true; // Wednesday
+        QVERIFY(Backend::isWithinSchedule(fullDay, at(3, 0, 0)));
+        QVERIFY(Backend::isWithinSchedule(fullDay, at(3, 23, 59)));
+        QVERIFY(!Backend::isWithinSchedule(fullDay, at(4, 3, 0)));
+    }
+
+    void scheduleAndIntentPersistInSettings() {
+        QTemporaryDir dir;
+        {
+            Backend backend(nullptr, dir.path());
+            backend.loadPlaylist();
+            QVERIFY(!backend.scheduleEnabled());
+            QVERIFY(!backend.signageWanted());
+            backend.setScheduleEnabled(true);
+            backend.setScheduleStartHour(7);
+            backend.setScheduleStartMinute(30);
+            backend.setScheduleEndHour(19);
+            backend.setScheduleEndMinute(45);
+            backend.setScheduleDay(1, false); // Tuesday off
+            backend.setScheduleDay(5, true); // Saturday on
+            backend.setSignageWanted(true);
+        }
+        QVERIFY(QFileInfo::exists(dir.filePath("settings.json")));
+
+        Backend reloaded(nullptr, dir.path());
+        reloaded.loadPlaylist();
+        QVERIFY(reloaded.scheduleEnabled());
+        QCOMPARE(reloaded.scheduleStartHour(), 7);
+        QCOMPARE(reloaded.scheduleStartMinute(), 30);
+        QCOMPARE(reloaded.scheduleEndHour(), 19);
+        QCOMPARE(reloaded.scheduleEndMinute(), 45);
+        QCOMPARE(reloaded.scheduleDays(),
+                 QVariantList({true, false, true, true, true, true, false}));
+        QVERIFY(reloaded.signageWanted());
+
+        // Out-of-range edits clamp instead of wrapping into another day.
+        reloaded.setScheduleStartHour(99);
+        QCOMPARE(reloaded.scheduleStartHour(), 23);
+        reloaded.setScheduleStartMinute(-5);
+        QCOMPARE(reloaded.scheduleStartMinute(), 0);
+        reloaded.setScheduleDay(7, true);
+        QCOMPARE(reloaded.scheduleDays(), QVariantList({true, false, true, true, true, true, false}));
+    }
+
+    void scheduleWaitsOutsideWindowAndPlaysInside() {
+        QTemporaryDir dir;
+        {
+            Backend backend(nullptr, dir.path());
+            backend.loadPlaylist();
+            backend.addTextSlide("Sale", "Half price today", 6);
+        }
+        QVERIFY(write(dir.filePath("loop.mp4"), "rendered-loop-bytes"));
+        FakeTv tv;
+        QVERIFY(tv.start());
+        Backend backend(nullptr, dir.path());
+        backend.loadPlaylist();
+        backend.setTvDescriptionUrl(tv.descriptionUrl());
+
+        // A schedule with no day on is a window that never opens today.
+        backend.setScheduleEnabled(true);
+        for (int day = 0; day < 7; ++day)
+            backend.setScheduleDay(day, false);
+        backend.setSignageWanted(true);
+        backend.evaluateSchedule();
+        QVERIFY(backend.waitingForSchedule());
+        QCOMPARE(backend.statusText(), QString("Waiting for the scheduled time."));
+        QVERIFY(!tv.actions.contains("Play"));
+
+        // Pressing Start outside the window waits too, and plays nothing.
+        backend.startSignage();
+        QVERIFY(backend.waitingForSchedule());
+        QVERIFY(!tv.actions.contains("Play"));
+
+        // The window opens (no schedule: always inside): the showing
+        // starts by itself, with nobody pressing anything again.
+        backend.setScheduleEnabled(false);
+        QTRY_VERIFY_WITH_TIMEOUT(tv.actions.contains("Play"), 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(backend.signageActive(), 8000);
+
+        backend.pollNow();
+        QTRY_COMPARE_WITH_TIMEOUT(backend.resumePosition(), 83.0, 8000);
+
+        // The window closes: playback stops, but the intent and the
+        // saved position survive until the next window.
+        backend.setScheduleEnabled(true);
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.signageActive(), 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(tv.actions.contains("Stop"), 8000);
+        QVERIFY(backend.signageWanted());
+        QVERIFY(backend.waitingForSchedule());
+        QCOMPARE(backend.resumePosition(), 83.0);
+
+        // A manual stop while waiting withdraws the intent outright.
+        backend.stopSignage();
+        QVERIFY(!backend.signageWanted());
+        QVERIFY(!backend.waitingForSchedule());
+    }
+
+    void serviceUnitInstallsWithFakeSystemctl() {
+        QTemporaryDir dir;
+        const QString systemctl = dir.filePath("systemctl");
+        QVERIFY(write(systemctl, "#!/bin/bash\n"
+                                 "echo \"$@\" >> '" + dir.path().toUtf8() + "/calls'\n"
+                                 "for a in \"$@\"; do\n"
+                                 "  if [ \"$a\" = \"is-enabled\" ]; then echo enabled; exit 0; fi\n"
+                                 "  if [ \"$a\" = \"is-active\" ]; then echo active; exit 0; fi\n"
+                                 "done\n"
+                                 "exit 0\n"));
+        QFile::setPermissions(systemctl, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+
+        const QString contents = Backend::serviceUnitContents("/usr/bin/loop");
+        QVERIFY(contents.contains("ExecStart=/usr/bin/loop play"));
+        QVERIFY(contents.contains("Restart=on-failure"));
+        QVERIFY(contents.contains("WantedBy=default.target"));
+
+        QString error;
+        QVERIFY2(Backend::installServiceUnit(dir.path(), "/usr/bin/loop", systemctl, &error),
+                 qPrintable(error));
+        const QString unitPath = Backend::serviceUnitPath(dir.path());
+        QCOMPARE(unitPath, dir.path() + "/systemd/user/loop.service");
+        QVERIFY(QFileInfo::exists(unitPath));
+        QFile calls(dir.filePath("calls"));
+        QVERIFY(calls.open(QIODevice::ReadOnly));
+        const QString callsText = QString::fromUtf8(calls.readAll());
+        QVERIFY(callsText.contains("daemon-reload"));
+        QVERIFY(callsText.contains("enable --now loop.service"));
+
+        const Backend::ServiceInfo info = Backend::serviceStatus(dir.path(), systemctl);
+        QVERIFY(info.installed);
+        QVERIFY(info.enabled);
+        QVERIFY(info.active);
+        QCOMPARE(info.unitPath, unitPath);
+
+        QVERIFY(Backend::uninstallServiceUnit(dir.path(), systemctl, &error));
+        QVERIFY(!QFileInfo::exists(unitPath));
+        QFile callsAgain(dir.filePath("calls"));
+        QVERIFY(callsAgain.open(QIODevice::ReadOnly));
+        QVERIFY(QString::fromUtf8(callsAgain.readAll()).contains("disable --now loop.service"));
+    }
+
     void segmentBuildersShapeFfmpegArgs() {
         const QStringList image = Backend::imageSegmentArgs("/x/a.jpg", "/c/seg-0.mp4", 8, 1280, 720);
         QVERIFY(image.join(' ').contains("scale=1280:720:force_original_aspect_ratio=decrease"));
@@ -1744,6 +1935,25 @@ private slots:
         QTRY_VERIFY(!kenBurnsCheck->property("checked").toBool());
         backend.setFadeSeconds(1);
         backend.setKenBurns(true);
+
+        // The schedule row: the switch lands on the backend, the spins
+        // follow it both ways. It goes back off before Space below,
+        // because a showing window nobody is inside would wait instead
+        // of playing, whatever the clock says when the test runs.
+        auto *scheduleCheck = item(window->contentItem(), "scheduleCheck");
+        QVERIFY(scheduleCheck);
+        QVERIFY(!scheduleCheck->property("checked").toBool());
+        QVERIFY(QMetaObject::invokeMethod(scheduleCheck, "toggle"));
+        QVERIFY(QMetaObject::invokeMethod(scheduleCheck, "toggled"));
+        QTRY_VERIFY(backend.scheduleEnabled());
+        auto *startHourCombo = item(window->contentItem(), "scheduleStartHourCombo");
+        QVERIFY(startHourCombo);
+        QCOMPARE(startHourCombo->property("currentIndex").toInt(), 8);
+        backend.setScheduleStartHour(7);
+        QTRY_COMPARE(startHourCombo->property("currentIndex").toInt(), 7);
+        QVERIFY(QMetaObject::invokeMethod(scheduleCheck, "toggle"));
+        QVERIFY(QMetaObject::invokeMethod(scheduleCheck, "toggled"));
+        QTRY_VERIFY(!backend.scheduleEnabled());
 
         QTest::keyClick(window, Qt::Key_Space);
         QTRY_VERIFY_WITH_TIMEOUT(tv.actions.contains("Play"), 8000);

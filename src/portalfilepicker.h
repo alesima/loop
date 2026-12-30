@@ -15,6 +15,7 @@ public:
 
     void openMedia() override;
     void openFolder() override;
+    void openAudio() override;
 
 private slots:
     void handleResponse(uint response, const QVariantMap &results);
@@ -23,7 +24,8 @@ private:
     enum class Action {
         None,
         Open,
-        Folder
+        Folder,
+        Audio
     };
 
     void requestFile(const QString &method, const QString &title,

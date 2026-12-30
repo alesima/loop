@@ -144,6 +144,9 @@ Backend::Backend(FilePicker *picker, const QString &appDataDir, QObject *parent)
         connect(m_picker, &FilePicker::folderSelected, this, [this](const QString &path) {
             setWatchFolder(path);
         });
+        connect(m_picker, &FilePicker::audioSelected, this, [this](const QString &path) {
+            setBackgroundTrack(path);
+        });
         connect(m_picker, &FilePicker::failed, this,
                 [this](const QString &) { setState(State::Error, 0); });
     }
@@ -183,9 +186,17 @@ Backend::Backend(FilePicker *picker, const QString &appDataDir, QObject *parent)
                 continue;
             m_foundDescriptions.append(url.toString());
             fetchDescription(url, [this, url](bool ok, const QString &name, const QString &model,
-                                              const QString &control) {
+                                              const QString &control, const QString &renderingControl) {
                 if (ok && m_scanning) {
-                    m_scanResults.append(Tv{name, model, url.toString(), control, true, {}});
+                    Tv tv;
+                    tv.name = name;
+                    tv.model = model;
+                    tv.descriptionUrl = url.toString();
+                    tv.controlUrl = control;
+                    tv.renderingControlUrl = renderingControl;
+                    tv.chosen = true;
+                    applySavedVolume(tv);
+                    m_scanResults.append(tv);
                     rebuildTvsCache();
                 }
             });
@@ -372,6 +383,37 @@ QString Backend::watchFolder() const {
 bool Backend::watchFolderEnabled() const {
     const Profile *current = currentProfile();
     return current ? current->watchFolderEnabled : false;
+}
+
+QString Backend::backgroundTrack() const {
+    const Profile *current = currentProfile();
+    return current ? current->backgroundTrack : QString();
+}
+
+void Backend::chooseBackgroundTrack() {
+    if (!m_picker) {
+        setState(State::Error, -9);
+        return;
+    }
+    m_picker->openAudio();
+}
+
+void Backend::setBackgroundTrack(const QString &path) {
+    Profile *current = currentProfile();
+    if (!current)
+        return;
+    const QString cleaned = cleanWatchPath(path);
+    // A non-audio path is never a track: the chooser only offers audio,
+    // and a playlist hand-edited to name a photo keeps its silence.
+    if (!cleaned.isEmpty() && !isAudioPath(cleaned))
+        return;
+    if (cleaned == current->backgroundTrack)
+        return;
+    current->backgroundTrack = cleaned;
+    current->dirty = true;
+    emit settingsChanged();
+    savePlaylist();
+    refreshPreview();
 }
 
 // --- playlist -----------------------------------------------------------------
@@ -791,6 +833,58 @@ void Backend::applyTvProfileAssignments() {
         tv.profileId = resolvedProfileId(tv);
 }
 
+void Backend::applySavedVolume(Tv &tv) const {
+    const auto saved = m_tvVolumes.constFind(tv.descriptionUrl);
+    if (saved != m_tvVolumes.constEnd() && saved->has) {
+        tv.volume = saved->volume;
+        tv.muted = saved->muted;
+    }
+}
+
+void Backend::applySavedTvVolumes() {
+    for (Tv &tv : m_tvs)
+        applySavedVolume(tv);
+}
+
+void Backend::applyTvVolume(const Tv &tv, const std::function<void()> &done) {
+    // Best effort by design: every path ends in done(), so a TV with no
+    // RenderingControl service (or one that errors) still gets its loop.
+    auto send = [this, tv, done](const QString &renderingControlUrl) {
+        if (renderingControlUrl.isEmpty() || tv.volume < 0) {
+            done();
+            return;
+        }
+        soapCall(renderingControlUrl, "SetVolume", setVolumeInner(tv.volume),
+                 [this, tv, done, renderingControlUrl](bool, const QByteArray &, int) {
+                     soapCall(renderingControlUrl, "SetMute", setMuteInner(tv.muted),
+                              [done](bool, const QByteArray &, int) { done(); }, QStringLiteral("RenderingControl:1"));
+                 },
+                 QStringLiteral("RenderingControl:1"));
+    };
+    if (!tv.renderingControlUrl.isEmpty()) {
+        send(tv.renderingControlUrl);
+        return;
+    }
+    if (tv.descriptionUrl.isEmpty()) {
+        done();
+        return;
+    }
+    fetchDescription(QUrl(tv.descriptionUrl),
+                     [this, tv, done, send](bool ok, const QString &, const QString &, const QString &control,
+                                            const QString &renderingControl) {
+                         if (ok) {
+                             for (Tv &known : m_tvs) {
+                                 if (known.descriptionUrl == tv.descriptionUrl) {
+                                     if (!control.isEmpty())
+                                         known.controlUrl = control;
+                                     known.renderingControlUrl = renderingControl;
+                                 }
+                             }
+                         }
+                         send(ok ? renderingControl : QString());
+                     });
+}
+
 QStringList Backend::neededProfileIds() const {
     QStringList ids;
     for (const Tv &tv : m_tvs) {
@@ -833,6 +927,15 @@ void Backend::loadTvProfileAssignments() {
     const QJsonObject assignments = root.value("tvProfiles").toObject();
     for (auto it = assignments.begin(); it != assignments.end(); ++it)
         m_tvProfiles.insert(it.key(), it.value().toString());
+    const QJsonObject volumes = root.value("tvVolumes").toObject();
+    for (auto it = volumes.begin(); it != volumes.end(); ++it) {
+        const QJsonObject saved = it.value().toObject();
+        if (!saved.contains("volume"))
+            continue;
+        m_tvVolumes.insert(it.key(),
+                           SavedVolume{normalizedVolume(saved.value("volume").toInt()), saved.value("muted").toBool(),
+                                       true});
+    }
     const QString current = root.value("currentProfile").toString();
     if (profileById(current) && profileById(current)->id == current)
         m_currentProfileId = current;
@@ -855,6 +958,7 @@ void Backend::loadPlaylist() {
     QDir().mkpath(appDir());
     m_profiles.clear();
     m_tvProfiles.clear();
+    m_tvVolumes.clear();
     // The loops on disk say nothing about what their clock items showed,
     // so the next start formats them fresh instead of trusting stale files.
     m_clockSnapshots.clear();
@@ -894,6 +998,10 @@ void Backend::loadPlaylist() {
         profile.watchFolderEnabled = object.value("watchFolderEnabled").toBool();
         if (profile.watchFolder.isEmpty())
             profile.watchFolderEnabled = false;
+        // Playlists saved before background tracks existed have no key and
+        // simply keep playing their videos' own sound.
+        const QString track = cleanWatchPath(object.value("backgroundTrack").toString());
+        profile.backgroundTrack = !track.isEmpty() && isAudioPath(track) ? track : QString();
         return profile;
     };
 
@@ -939,6 +1047,15 @@ void Backend::loadPlaylist() {
     m_currentProfileId = root.value("currentProfile").toString();
     if (!profileById(m_currentProfileId) || profileById(m_currentProfileId)->id != m_currentProfileId)
         m_currentProfileId = m_profiles.first().id;
+    const QJsonObject volumes = root.value("tvVolumes").toObject();
+    for (auto it = volumes.begin(); it != volumes.end(); ++it) {
+        const QJsonObject saved = it.value().toObject();
+        if (!saved.contains("volume"))
+            continue;
+        m_tvVolumes.insert(it.key(),
+                           SavedVolume{normalizedVolume(saved.value("volume").toInt()), saved.value("muted").toBool(),
+                                       true});
+    }
     for (Profile &profile : m_profiles)
         profile.dirty = !QFileInfo::exists(outputPath(profile.id));
 
@@ -989,7 +1106,8 @@ void Backend::savePlaylist() {
                                     {"fadeSeconds", profile.fadeSeconds},
                                     {"kenBurns", profile.kenBurns},
                                     {"watchFolder", profile.watchFolder},
-                                    {"watchFolderEnabled", profile.watchFolderEnabled}});
+                                    {"watchFolderEnabled", profile.watchFolderEnabled},
+                                    {"backgroundTrack", profile.backgroundTrack}});
     }
     // Assignments to profiles that no longer exist are dropped with them.
     QJsonObject assignments;
@@ -1001,13 +1119,23 @@ void Backend::savePlaylist() {
         kept.insert(it.key(), it.value());
     }
     m_tvProfiles = kept;
+    // A saved volume belongs to a TV by its address, whatever profile it
+    // shows, so none of them is pruned here: an unplugged TV that comes
+    // back still gets the volume it was left at.
+    QJsonObject savedVolumes;
+    for (auto it = m_tvVolumes.begin(); it != m_tvVolumes.end(); ++it) {
+        if (!it.value().has)
+            continue;
+        savedVolumes.insert(it.key(), QJsonObject{{"volume", it.value().volume}, {"muted", it.value().muted}});
+    }
     QSaveFile file(appDir() + "/playlist.json");
     file.setDirectWriteFallback(false);
     if (!file.open(QIODevice::WriteOnly))
         return;
     file.write(QJsonDocument(QJsonObject{{"profiles", profiles},
                                           {"currentProfile", m_currentProfileId},
-                                          {"tvProfiles", assignments}})
+                                          {"tvProfiles", assignments},
+                                          {"tvVolumes", savedVolumes}})
                    .toJson(QJsonDocument::Indented));
     file.commit();
 }
@@ -1236,7 +1364,9 @@ void Backend::rebuildTvsCache() {
                                  {"descriptionUrl", tv.descriptionUrl},
                                  {"chosen", tv.chosen},
                                  {"profileId", profileId},
-                                 {"profileName", profile ? profile->name : profileId}});
+                                 {"profileName", profile ? profile->name : profileId},
+                                 {"volume", tv.volume},
+                                 {"muted", tv.muted}});
     }
     m_tvsCache = cache;
     emit tvsChanged();
@@ -1255,6 +1385,10 @@ QString Backend::kindForPath(const QString &path) {
     if (suffixIn(path, {"mp4", "mkv", "mov", "avi", "webm", "m4v", "mpg", "mpeg"}))
         return "video";
     return {};
+}
+
+bool Backend::isAudioPath(const QString &path) {
+    return suffixIn(path, {"mp3", "wav", "ogg", "oga", "m4a", "aac", "flac", "opus", "aif", "aiff", "wma"});
 }
 
 QStringList Backend::supportedWatchPaths(const QStringList &paths) {
@@ -1718,16 +1852,124 @@ void Backend::setTvChosen(int index, bool chosen) {
     rebuildTvsCache();
 }
 
+void Backend::setTvVolume(int index, int volume) {
+    if (index < 0 || index >= m_tvs.size())
+        return;
+    const int clamped = normalizedVolume(volume);
+    Tv &tv = m_tvs[index];
+    if (tv.volume == clamped && m_tvVolumes.value(tv.descriptionUrl).has
+        && m_tvVolumes.value(tv.descriptionUrl).volume == clamped)
+        return;
+    tv.volume = clamped;
+    SavedVolume &saved = m_tvVolumes[tv.descriptionUrl];
+    saved.volume = clamped;
+    saved.muted = tv.muted;
+    saved.has = true;
+    rebuildTvsCache();
+    savePlaylist();
+    // Heard at once: the TV the slider belongs to gets the new level now,
+    // not only at the next connect.
+    applyTvVolume(tv, [] {});
+}
+
+void Backend::setTvMuted(int index, bool muted) {
+    if (index < 0 || index >= m_tvs.size())
+        return;
+    Tv &tv = m_tvs[index];
+    // Muting before any volume was chosen keeps the last volume the TV
+    // itself reported (or the slider's middle when it reported none), so
+    // the saved state is always a complete volume-plus-mute pair.
+    if (!m_tvVolumes.value(tv.descriptionUrl).has && tv.volume < 0)
+        tv.volume = 50;
+    if (tv.muted == muted && m_tvVolumes.value(tv.descriptionUrl).has
+        && m_tvVolumes.value(tv.descriptionUrl).muted == muted)
+        return;
+    tv.muted = muted;
+    SavedVolume &saved = m_tvVolumes[tv.descriptionUrl];
+    saved.volume = tv.volume;
+    saved.muted = muted;
+    saved.has = true;
+    rebuildTvsCache();
+    savePlaylist();
+    applyTvVolume(tv, [] {});
+}
+
+void Backend::refreshTvVolume(int index) {
+    if (index < 0 || index >= m_tvs.size())
+        return;
+    const Tv tv = m_tvs.at(index);
+    // A saved volume is the one this TV will be restored to; asking the TV
+    // what it remembers must not overwrite the answer on the way in.
+    if (m_tvVolumes.value(tv.descriptionUrl).has)
+        return;
+    const QString descriptionUrl = tv.descriptionUrl;
+    auto ask = [this, index, descriptionUrl](const QString &renderingControlUrl) {
+        if (renderingControlUrl.isEmpty())
+            return;
+        soapCall(renderingControlUrl, "GetVolume", "<InstanceID>0</InstanceID><Channel>Master</Channel>",
+                 [this, index, descriptionUrl, renderingControlUrl](bool ok, const QByteArray &body, int) {
+                     if (ok && index < m_tvs.size() && m_tvs.at(index).descriptionUrl == descriptionUrl
+                         && !m_tvVolumes.value(descriptionUrl).has) {
+                         const int volume = volumeFromXml(body);
+                         if (volume >= 0 && volume != m_tvs.at(index).volume) {
+                             m_tvs[index].volume = volume;
+                             rebuildTvsCache();
+                         }
+                     }
+                     if (index >= m_tvs.size() || m_tvs.at(index).descriptionUrl != descriptionUrl)
+                         return;
+                     soapCall(renderingControlUrl, "GetMute", "<InstanceID>0</InstanceID><Channel>Master</Channel>",
+                              [this, index, descriptionUrl](bool muteOk, const QByteArray &muteBody, int) {
+                                  if (muteOk && index < m_tvs.size()
+                                      && m_tvs.at(index).descriptionUrl == descriptionUrl
+                                      && !m_tvVolumes.value(descriptionUrl).has) {
+                                      const bool mut = muteFromXml(muteBody);
+                                      if (mut != m_tvs.at(index).muted) {
+                                          m_tvs[index].muted = mut;
+                                          rebuildTvsCache();
+                                      }
+                                  }
+                              },
+                              QStringLiteral("RenderingControl:1"));
+                 },
+                 QStringLiteral("RenderingControl:1"));
+    };
+    if (!tv.renderingControlUrl.isEmpty()) {
+        ask(tv.renderingControlUrl);
+        return;
+    }
+    if (tv.descriptionUrl.isEmpty())
+        return;
+    fetchDescription(QUrl(tv.descriptionUrl),
+                     [this, ask, descriptionUrl](bool ok, const QString &, const QString &, const QString &control,
+                                                 const QString &renderingControl) {
+                         if (!ok)
+                             return;
+                         for (Tv &known : m_tvs) {
+                             if (known.descriptionUrl == descriptionUrl) {
+                                 if (!control.isEmpty())
+                                     known.controlUrl = control;
+                                 known.renderingControlUrl = renderingControl;
+                             }
+                         }
+                         ask(renderingControl);
+                     });
+}
+
 void Backend::setTvDescriptionUrl(const QString &url) {
     m_tvs.clear();
     addTvDescriptionUrl(url);
 }
 
 void Backend::addTvDescriptionUrl(const QString &url) {
-    Tv tv{{}, {}, url, {}, true, {}};
+    Tv tv;
+    tv.descriptionUrl = url;
+    tv.chosen = true;
     tv.profileId = resolvedProfileId(tv);
+    applySavedVolume(tv);
     m_tvs.append(tv);
     rebuildTvsCache();
+    refreshTvVolume(m_tvs.size() - 1);
 }
 
 // --- pure helpers ---------------------------------------------------------------
@@ -1785,11 +2027,11 @@ QString Backend::didlMetadata(const QString &title, const QUrl &url, const QStri
            "</item></DIDL-Lite>";
 }
 
-QByteArray Backend::soapEnvelope(const QString &action, const QString &inner) {
+QByteArray Backend::soapEnvelope(const QString &action, const QString &inner, const QString &serviceNamespace) {
     const QString body = "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
                          "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" "
                          "s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">"
-                         "<s:Body><u:" + action + " xmlns:u=\"urn:schemas-upnp-org:service:AVTransport:1\">"
+                         "<s:Body><u:" + action + " xmlns:u=\"" + serviceNamespace + "\">"
                          + inner + "</u:" + action + "></s:Body></s:Envelope>";
     return body.toUtf8();
 }
@@ -1802,7 +2044,8 @@ QString Backend::setUriInner(const QUrl &url, const QString &metadata) {
            + "</CurrentURI><CurrentURIMetaData>" + xmlEscape(metadata) + "</CurrentURIMetaData>";
 }
 
-bool Backend::parseDescription(const QByteArray &xml, QString *name, QString *model, QString *control) {
+bool Backend::parseDescription(const QByteArray &xml, QString *name, QString *model, QString *control,
+                               QString *renderingControl) {
     const QString type = tagText(xml, "deviceType");
     if (!type.contains("MediaRenderer"))
         return false;
@@ -1810,25 +2053,56 @@ bool Backend::parseDescription(const QByteArray &xml, QString *name, QString *mo
         *name = tagText(xml, "friendlyName");
     if (model)
         *model = tagText(xml, "modelName");
-    if (control) {
+    if (control || renderingControl) {
         static const QRegularExpression service(R"(<service>(.*?)</service>)",
                                                 QRegularExpression::DotMatchesEverythingOption);
         static const QRegularExpression typeTag(R"(<serviceType>([^<]*)</serviceType>)");
         static const QRegularExpression controlTag(R"(<controlURL>([^<]*)</controlURL>)");
-        control->clear();
+        if (control)
+            control->clear();
+        if (renderingControl)
+            renderingControl->clear();
         const QString text = QString::fromUtf8(xml);
         auto it = service.globalMatch(text);
         while (it.hasNext()) {
             const QString block = it.next().captured(1);
-            if (typeTag.match(block).captured(1).contains("AVTransport")) {
+            const QString serviceType = typeTag.match(block).captured(1);
+            if (control && control->isEmpty() && serviceType.contains("AVTransport"))
                 *control = controlTag.match(block).captured(1);
-                break;
-            }
+            else if (renderingControl && renderingControl->isEmpty() && serviceType.contains("RenderingControl"))
+                *renderingControl = controlTag.match(block).captured(1);
         }
-        if (control->isEmpty())
+        // AVTransport is what makes a description usable at all; a TV
+        // without RenderingControl simply has no volume to control.
+        if (control && control->isEmpty())
             return false;
     }
     return true;
+}
+
+int Backend::normalizedVolume(int volume) {
+    return qBound(0, volume, 100);
+}
+
+QString Backend::setVolumeInner(int volume) {
+    return "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>"
+           + QString::number(normalizedVolume(volume)) + "</DesiredVolume>";
+}
+
+QString Backend::setMuteInner(bool muted) {
+    return QStringLiteral("<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>%1</DesiredMute>")
+        .arg(muted ? 1 : 0);
+}
+
+int Backend::volumeFromXml(const QByteArray &xml) {
+    bool ok = false;
+    const int volume = tagText(xml, "CurrentVolume").toInt(&ok);
+    return ok ? normalizedVolume(volume) : -1;
+}
+
+bool Backend::muteFromXml(const QByteArray &xml) {
+    const QString value = tagText(xml, "CurrentMute").trimmed().toLower();
+    return value == QStringLiteral("1") || value == QStringLiteral("true");
 }
 
 QString Backend::transportStateFromXml(const QByteArray &xml) {
@@ -2123,6 +2397,37 @@ QStringList Backend::rotationArgs(const QString &loopPath, const QString &outPat
             "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-profile:v", "main",
             "-level", "4.1", "-preset", "veryfast", "-crf", "20",
             "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", outPath};
+}
+
+double Backend::backgroundFadeSeconds(double loopDuration) {
+    if (loopDuration <= 0)
+        return 0;
+    return qMin(1.0, loopDuration / 2);
+}
+
+QStringList Backend::backgroundMixArgs(const QString &loopPath, const QString &trackPath, double loopDuration,
+                                       const QString &out) {
+    if (loopPath.isEmpty() || trackPath.isEmpty() || loopDuration <= 0)
+        return {};
+    // The track is looped until it covers the whole loop, trimmed to the
+    // loop's length, and faded in and out at the edges: the TV restarts
+    // the file at the wrap, and without the fades that restart is a click
+    // or a blast. The limiter keeps the sum of the loop's own sound and
+    // the track from ever clipping.
+    const double fade = backgroundFadeSeconds(loopDuration);
+    const QString duration = secondsText(loopDuration);
+    QString background = "[1:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,atrim=0:" + duration
+                         + ",asetpts=PTS-STARTPTS";
+    if (fade > 0) {
+        background += ",afade=t=in:st=0:d=" + secondsText(fade) + ",afade=t=out:st="
+                      + secondsText(loopDuration - fade) + ":d=" + secondsText(fade);
+    }
+    background += "[bg]";
+    const QString filter = "[0:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[loop];"
+                           + background + ";[loop][bg]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[a]";
+    return {"-y", "-i", loopPath, "-stream_loop", "-1", "-i", trackPath, "-filter_complex",
+            filter,                 "-map", "0:v", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", "-b:a", "128k",
+            "-ar",                  "48000", "-ac", "2", "-movflags", "+faststart", out};
 }
 
 QString Backend::concatListText(const QStringList &segments) {
@@ -2448,16 +2753,18 @@ void Backend::httpGet(const QUrl &url, ReplyCallback callback) {
 }
 
 void Backend::soapCall(const QString &controlUrl, const QString &action, const QString &inner,
-                       ReplyCallback callback) {
+                       ReplyCallback callback, const QString &service) {
     if (controlUrl.isEmpty()) {
         callback(false, {}, 0);
         return;
     }
     QNetworkRequest request{QUrl(controlUrl)};
     request.setHeader(QNetworkRequest::ContentTypeHeader, "text/xml; charset=\"utf-8\"");
-    request.setRawHeader("SOAPACTION", ("\"urn:schemas-upnp-org:service:AVTransport:1#" + action + "\"").toUtf8());
+    request.setRawHeader("SOAPACTION",
+                         ("\"urn:schemas-upnp-org:service:" + service + "#" + action + "\"").toUtf8());
     request.setTransferTimeout(30000);
-    QNetworkReply *reply = m_net->post(request, soapEnvelope(action, inner));
+    QNetworkReply *reply =
+        m_net->post(request, soapEnvelope(action, inner, QStringLiteral("urn:schemas-upnp-org:service:") + service));
     connect(reply, &QNetworkReply::finished, this, [reply, callback] {
         const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         const QByteArray body = reply->readAll();
@@ -2467,20 +2774,23 @@ void Backend::soapCall(const QString &controlUrl, const QString &action, const Q
     });
 }
 
-void Backend::fetchDescription(const QUrl &url,
-                               const std::function<void(bool, const QString &, const QString &, const QString &)> &done) {
+void Backend::fetchDescription(
+    const QUrl &url,
+    const std::function<void(bool, const QString &, const QString &, const QString &, const QString &)> &done) {
     httpGet(url, [url, done](bool ok, const QByteArray &body, int) {
-        QString name, model, control;
-        if (!ok || !parseDescription(body, &name, &model, &control)) {
-            done(false, {}, {}, {});
+        QString name, model, control, renderingControl;
+        if (!ok || !parseDescription(body, &name, &model, &control, &renderingControl)) {
+            done(false, {}, {}, {}, {});
             return;
         }
-        done(true, name, model, url.resolved(QUrl(control)).toString());
+        done(true, name, model, url.resolved(QUrl(control)).toString(),
+             renderingControl.isEmpty() ? QString() : url.resolved(QUrl(renderingControl)).toString());
     });
 }
 
 void Backend::rendererState(const QUrl &descriptionUrl, const std::function<void(const QString &)> &done) {
-    fetchDescription(descriptionUrl, [this, done](bool ok, const QString &, const QString &, const QString &control) {
+    fetchDescription(descriptionUrl,
+                     [this, done](bool ok, const QString &, const QString &, const QString &control, const QString &) {
         if (!ok) {
             done({});
             return;
@@ -2493,7 +2803,8 @@ void Backend::rendererState(const QUrl &descriptionUrl, const std::function<void
 }
 
 void Backend::stopRenderer(const QUrl &descriptionUrl, const std::function<void(bool)> &done) {
-    fetchDescription(descriptionUrl, [this, done](bool ok, const QString &, const QString &, const QString &control) {
+    fetchDescription(descriptionUrl,
+                     [this, done](bool ok, const QString &, const QString &, const QString &control, const QString &) {
         if (!ok) {
             done(false);
             return;
@@ -2564,8 +2875,14 @@ void Backend::finishScan() {
     m_scanQueue.clear();
     m_tvs = m_scanResults;
     applyTvProfileAssignments();
+    applySavedTvVolumes();
     rebuildTvsCache();
     emit scanningChanged();
+    // The sliders show what each TV is set to now; a scan that finds the
+    // TV's saved volume already knows it, and refreshTvVolume leaves those
+    // rows alone.
+    for (int i = 0; i < m_tvs.size(); ++i)
+        refreshTvVolume(i);
     if (!m_signage && !m_rendering)
         setState(State::Ready);
     emit scanFinished();
@@ -2607,15 +2924,25 @@ void Backend::probeHosts() {
                             && reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() == 200;
             reply->deleteLater();
             if (m_scanning && ok) {
-                QString name, model, control;
-                if (parseDescription(body, &name, &model, &control)) {
+                QString name, model, control, renderingControl;
+                if (parseDescription(body, &name, &model, &control, &renderingControl)) {
                     const QString descUrl = "http://" + host + ":9197/dmr";
                     bool known = false;
                     for (const Tv &tv : m_scanResults)
                         known = known || tv.descriptionUrl == descUrl;
-                    if (!known)
-                        m_scanResults.append(Tv{name, model, descUrl,
-                                                QUrl(descUrl).resolved(QUrl(control)).toString(), true, {}});
+                    if (!known) {
+                        Tv tv;
+                        tv.name = name;
+                        tv.model = model;
+                        tv.descriptionUrl = descUrl;
+                        tv.controlUrl = QUrl(descUrl).resolved(QUrl(control)).toString();
+                        tv.renderingControlUrl = renderingControl.isEmpty()
+                                                      ? QString()
+                                                      : QUrl(descUrl).resolved(QUrl(renderingControl)).toString();
+                        tv.chosen = true;
+                        applySavedVolume(tv);
+                        m_scanResults.append(tv);
+                    }
                 }
             }
             if (m_scanning) {
@@ -2676,6 +3003,11 @@ bool Backend::queueRender(const QStringList &profileIds) {
                 emit renderFinished(false);
                 return false;
             }
+        }
+        if (!profile->backgroundTrack.isEmpty() && !QFileInfo::exists(profile->backgroundTrack)) {
+            setState(State::Error, -8, QFileInfo(profile->backgroundTrack).fileName());
+            emit renderFinished(false);
+            return false;
         }
     }
     bool hasText = false;
@@ -2797,25 +3129,38 @@ void Backend::buildSegments() {
         m_segmentsHeight = h;
     // A refresh joins straight into the staged file; a normal render
     // goes to the tmp file finishRender renames over the profile's loop.
+    // With a background track the join lands in an intermediate file and
+    // one more job mixes the track over it; without one the join is the
+    // last job, exactly as before.
     const QString out = m_renderMode == RenderMode::ClockRefresh
                             ? cacheDir() + "/loop-next.mp4"
                             : outputPath(m_renderProfileId) + ".tmp.mp4";
+    const double loopDuration = plannedLoopDuration(durations, profile->fadeSeconds);
+    const bool hasTrack = !profile->backgroundTrack.isEmpty();
+    const QString joined = hasTrack ? cacheDir() + (m_renderMode == RenderMode::ClockRefresh
+                                                        ? "/joined-next.mp4"
+                                                        : "/joined.mp4")
+                                    : out;
     if (effectiveFadeSeconds(durations, profile->fadeSeconds) > 0) {
         // Fading re-encodes the joined loop instead of copying it, which is
         // the slow step; giving it the loop's own duration as its span keeps
         // the progress bar moving through it rather than sitting at 100%.
-        const double loopDuration = plannedLoopDuration(durations, profile->fadeSeconds);
         m_plannedTotal += loopDuration;
-        m_jobs.append(Job{xfadeJoinArgs(segments, durations, profile->fadeSeconds, out, w, h), -1, loopDuration});
-        return;
+        m_jobs.append(Job{xfadeJoinArgs(segments, durations, profile->fadeSeconds, joined, w, h), -1, loopDuration});
+    } else {
+        const QString listFile = cacheDir() + "/concat.txt";
+        QFile listHandle(listFile);
+        if (listHandle.open(QIODevice::WriteOnly))
+            listHandle.write(concatListText(segments).toUtf8());
+        m_jobs.append(Job{{"-y", "-f", "concat", "-safe", "0", "-i", listFile, "-c", "copy",
+                           "-movflags", "+faststart", joined},
+                          -1, 0});
     }
-    const QString listFile = cacheDir() + "/concat.txt";
-    QFile listHandle(listFile);
-    if (listHandle.open(QIODevice::WriteOnly))
-        listHandle.write(concatListText(segments).toUtf8());
-    m_jobs.append(Job{{"-y", "-f", "concat", "-safe", "0", "-i", listFile, "-c", "copy",
-                       "-movflags", "+faststart", out},
-                      -1, 0});
+    if (hasTrack) {
+        m_plannedTotal += loopDuration;
+        m_jobs.append(
+            Job{backgroundMixArgs(joined, profile->backgroundTrack, loopDuration, out), -1, loopDuration});
+    }
 }
 
 void Backend::runNextJob() {
@@ -3186,11 +3531,13 @@ void Backend::startNextTv() {
         return;
     }
     fetchDescription(QUrl(tv.descriptionUrl),
-                     [this, index](bool ok, const QString &name, const QString &model, const QString &control) {
+                     [this, index](bool ok, const QString &name, const QString &model, const QString &control,
+                                   const QString &renderingControl) {
                          if (ok && index < m_tvs.size()) {
                              m_tvs[index].name = name;
                              m_tvs[index].model = model;
                              m_tvs[index].controlUrl = control;
+                             m_tvs[index].renderingControlUrl = renderingControl;
                              rebuildTvsCache();
                              castToTv(index);
                              return;
@@ -3207,15 +3554,25 @@ void Backend::castToTv(int tvIndex) {
         startNextTv();
         return;
     }
-    setAndPlay(controlUrl, inner, [this, tvIndex, controlUrl, profileId](bool ok, int errorCode) {
-        if (ok) {
-            m_active.append(ActiveTv{tvIndex, controlUrl, profileId, 0});
-            ++m_startedCount;
-        } else if (errorCode != 0) {
-            m_lastCastError = errorCode;
-        }
-        startNextTv();
-    });
+    auto play = [this, tvIndex, controlUrl, profileId, inner] {
+        setAndPlay(controlUrl, inner, [this, tvIndex, controlUrl, profileId](bool ok, int errorCode) {
+            if (ok) {
+                m_active.append(ActiveTv{tvIndex, controlUrl, profileId, 0});
+                ++m_startedCount;
+            } else if (errorCode != 0) {
+                m_lastCastError = errorCode;
+            }
+            startNextTv();
+        });
+    };
+    // Connecting restores this TV's saved volume and mute before the loop
+    // starts, so loudness is the one chosen for this TV and not whatever
+    // the last person left it at. A TV with no saved volume keeps its own.
+    const Tv tv = m_tvs.value(tvIndex);
+    if (m_tvVolumes.value(tv.descriptionUrl).has)
+        applyTvVolume(tv, play);
+    else
+        play();
 }
 
 void Backend::setAndPlay(const QString &controlUrl, const QString &signageInner,

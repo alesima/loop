@@ -76,7 +76,8 @@ QString fakeHyprctl(const QString &directory) {
 }
 
 // A DLNA renderer just enough for Beam: serves a Samsung-shaped description
-// and answers AVTransport actions, keeping the transport state the test set.
+// and answers AVTransport and RenderingControl actions, keeping the
+// transport state and the volume the test set.
 struct FakeTv {
     QTcpServer server;
     QStringList actions;
@@ -84,6 +85,8 @@ struct FakeTv {
     QString lastSeekTarget;
     double positionSec = 83;
     QString transportState = "PLAYING";
+    int volume = 30;
+    bool muted = false;
     QMap<QTcpSocket *, QByteArray> buffers;
 
     bool start() {
@@ -114,9 +117,12 @@ struct FakeTv {
         respond(socket, headers, request);
     }
     static QString envelope(const QString &action, const QString &inner) {
+        const bool rendering = action == "GetVolume" || action == "SetVolume" || action == "GetMute"
+                               || action == "SetMute";
         return "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
                "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\">"
-               "<s:Body><u:" + action + "Response xmlns:u=\"urn:schemas-upnp-org:service:AVTransport:1\">"
+               "<s:Body><u:" + action + "Response xmlns:u=\"urn:schemas-upnp-org:service:"
+               + (rendering ? "RenderingControl:1" : "AVTransport:1") + "\">"
                + inner + "</u:" + action + "Response></s:Body></s:Envelope>";
     }
     void respond(QTcpSocket *socket, const QString &headers, const QString &request) {
@@ -130,11 +136,14 @@ struct FakeTv {
                    "<serviceList><service>"
                    "<serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>"
                    "<controlURL>/upnp/control/AVTransport1</controlURL>"
+                   "</service><service>"
+                   "<serviceType>urn:schemas-upnp-org:service:RenderingControl:1</serviceType>"
+                   "<controlURL>/upnp/control/RenderingControl1</controlURL>"
                    "</service></serviceList></device></root>";
         } else {
             QString action;
             for (const char *candidate : {"SetAVTransportURI", "GetTransportInfo", "GetPositionInfo", "Seek",
-                                          "Play", "Pause", "Stop"}) {
+                                          "Play", "Pause", "Stop", "GetVolume", "SetVolume", "GetMute", "SetMute"}) {
                 if (headers.contains('#' + QString(candidate)))
                     action = candidate;
             }
@@ -147,7 +156,14 @@ struct FakeTv {
                 transportState = "PAUSED_PLAYBACK";
             else if (action == "Stop")
                 transportState = "STOPPED";
-            else if (action == "Seek") {
+            else if (action == "SetVolume") {
+                static const QRegularExpression wanted(R"(<DesiredVolume>([^<]*)</DesiredVolume>)");
+                volume = wanted.match(request).captured(1).toInt();
+            } else if (action == "SetMute") {
+                static const QRegularExpression wanted(R"(<DesiredMute>([^<]*)</DesiredMute>)");
+                const QString value = wanted.match(request).captured(1);
+                muted = value == "1" || value == "true";
+            } else if (action == "Seek") {
                 static const QRegularExpression target(R"(<Target>([^<]*)</Target>)");
                 lastSeekTarget = target.match(request).captured(1);
                 transportState = "PLAYING";
@@ -164,6 +180,10 @@ struct FakeTv {
             } else if (action == "GetTransportInfo")
                 inner = "<CurrentTransportState>" + transportState + "</CurrentTransportState>"
                         "<CurrentTransportStatus>OK</CurrentTransportStatus><CurrentSpeed>1</CurrentSpeed>";
+            else if (action == "GetVolume")
+                inner = "<CurrentVolume>" + QString::number(volume) + "</CurrentVolume><Channel>Master</Channel>";
+            else if (action == "GetMute")
+                inner = QString("<CurrentMute>%1</CurrentMute><Channel>Master</Channel>").arg(muted ? 1 : 0);
             body = envelope(action, inner);
         }
         const QByteArray payload = body.toUtf8();
@@ -181,10 +201,13 @@ class FakePicker : public FilePicker {
 public:
     void openMedia() override { opened = true; }
     void openFolder() override { folderOpened = true; }
+    void openAudio() override { audioOpened = true; }
     void select(const QList<QUrl> &urls) { emit mediaSelected(urls); }
     void selectFolder(const QString &path) { emit folderSelected(path); }
+    void selectAudio(const QString &path) { emit audioSelected(path); }
     bool opened = false;
     bool folderOpened = false;
+    bool audioOpened = false;
 };
 
 QJsonObject readCatalog(const QString &path) {
@@ -759,6 +782,154 @@ private slots:
         QVERIFY(Backend::xfadeJoinArgs({"/c/a.mp4", "/c/b.mp4"}, {8}, 1.0, "/c/loop.mp4", 1280, 720).isEmpty());
     }
 
+    void backgroundMixShapesFfmpegArgs() {
+        // One second of fade at each edge, halved when the loop is too
+        // short for a whole second at both ends.
+        QCOMPARE(Backend::backgroundFadeSeconds(20.0), 1.0);
+        QCOMPARE(Backend::backgroundFadeSeconds(3.0), 1.0);
+        QCOMPARE(Backend::backgroundFadeSeconds(1.2), 0.6);
+        QCOMPARE(Backend::backgroundFadeSeconds(0.0), 0.0);
+        QCOMPARE(Backend::backgroundFadeSeconds(-4.0), 0.0);
+
+        const QStringList mix = Backend::backgroundMixArgs("/c/joined.mp4", "/m/store music.mp3", 20.0, "/c/out.mp4");
+        const QString mixed = mix.join(' ');
+        // The track loops until it covers the loop and is trimmed to it,
+        // faded at both edges so the wrap never clicks, then mixed under
+        // a limiter over the loop's own sound; the video is copied.
+        QVERIFY(mix.contains("-stream_loop"));
+        QVERIFY(mix.contains("-1"));
+        QVERIFY(mix.contains("/m/store music.mp3"));
+        QVERIFY(mixed.contains("atrim=0:20.000"));
+        QVERIFY(mixed.contains("afade=t=in:st=0:d=1.000"));
+        QVERIFY(mixed.contains("afade=t=out:st=19.000:d=1.000"));
+        QVERIFY(mixed.contains("amix=inputs=2:duration=first:normalize=0"));
+        QVERIFY(mixed.contains("alimiter=limit=0.95"));
+        QVERIFY(mix.contains("0:v"));
+        QVERIFY(mixed.contains("-c:v copy"));
+        QVERIFY(mix.contains("+faststart"));
+
+        const QStringList shortMix = Backend::backgroundMixArgs("/c/joined.mp4", "/m/t.wav", 1.2, "/c/out.mp4");
+        QVERIFY(shortMix.join(' ').contains("afade=t=in:st=0:d=0.600"));
+        QVERIFY(shortMix.join(' ').contains("afade=t=out:st=0.600:d=0.600"));
+
+        // No track, no loop, or no length: no mix job at all, so a render
+        // without a track keeps the old join (and its audio) untouched.
+        QVERIFY(Backend::backgroundMixArgs("/c/joined.mp4", "", 20.0, "/c/out.mp4").isEmpty());
+        QVERIFY(Backend::backgroundMixArgs("", "/m/t.mp3", 20.0, "/c/out.mp4").isEmpty());
+        QVERIFY(Backend::backgroundMixArgs("/c/joined.mp4", "/m/t.mp3", 0.0, "/c/out.mp4").isEmpty());
+
+        QVERIFY(Backend::isAudioPath("/media/store.MP3"));
+        QVERIFY(Backend::isAudioPath("/media/store.wav"));
+        QVERIFY(Backend::isAudioPath("/media/store.flac"));
+        QVERIFY(!Backend::isAudioPath("/media/clip.mp4"));
+        QVERIFY(!Backend::isAudioPath("/media/photo.jpg"));
+        QVERIFY(!Backend::isAudioPath(""));
+        // A video is not a track, and kindForPath still says so: dropping
+        // an mp3 in a watch folder must not make it a playlist item.
+        QCOMPARE(Backend::kindForPath("/media/store.mp3"), QString());
+    }
+
+    void backgroundTrackPersistsPerProfile() {
+        QTemporaryDir dir;
+        Backend backend(nullptr, dir.path());
+        backend.loadPlaylist();
+        QVERIFY(backend.backgroundTrack().isEmpty());
+        backend.setBackgroundTrack("/media/store.mp3");
+        QCOMPARE(backend.backgroundTrack(), QString("/media/store.mp3"));
+        // A non-audio path is refused, leaving the track as it was.
+        backend.setBackgroundTrack("/media/notes.txt");
+        QCOMPARE(backend.backgroundTrack(), QString("/media/store.mp3"));
+
+        const QString counterId = backend.addProfile("Counter");
+        QVERIFY(!counterId.isEmpty());
+        QVERIFY(backend.backgroundTrack().isEmpty());
+        backend.setBackgroundTrack("/media/counter.wav");
+        backend.setCurrentProfile("default");
+        QCOMPARE(backend.backgroundTrack(), QString("/media/store.mp3"));
+        backend.setCurrentProfile(counterId);
+        QCOMPARE(backend.backgroundTrack(), QString("/media/counter.wav"));
+
+        Backend reloaded(nullptr, dir.path());
+        reloaded.loadPlaylist();
+        QCOMPARE(reloaded.currentProfileId(), counterId);
+        QCOMPARE(reloaded.backgroundTrack(), QString("/media/counter.wav"));
+        reloaded.setCurrentProfile("default");
+        QCOMPARE(reloaded.backgroundTrack(), QString("/media/store.mp3"));
+        // Clearing one profile's track leaves the other's alone.
+        reloaded.setCurrentProfile(counterId);
+        reloaded.setBackgroundTrack("");
+        QVERIFY(reloaded.backgroundTrack().isEmpty());
+
+        Backend again(nullptr, dir.path());
+        again.loadPlaylist();
+        again.setCurrentProfile(counterId);
+        QVERIFY(again.backgroundTrack().isEmpty());
+        again.setCurrentProfile("default");
+        QCOMPARE(again.backgroundTrack(), QString("/media/store.mp3"));
+
+        // A playlist saved before background tracks existed has none.
+        QTemporaryDir oldDir;
+        QVERIFY(write(oldDir.filePath("playlist.json"),
+                      R"({"items":[{"kind":"text","title":"Old","text":"Body","duration":5}]})"));
+        Backend old(nullptr, oldDir.path());
+        old.loadPlaylist();
+        QVERIFY(old.backgroundTrack().isEmpty());
+    }
+
+    void backgroundTrackRendersOverTheLoop() {
+        QVERIFY2(!QStandardPaths::findExecutable("ffmpeg").isEmpty(), "ffmpeg not found");
+        QVERIFY2(!QStandardPaths::findExecutable("ffprobe").isEmpty(), "ffprobe not found");
+        auto run = [](const QString &program, const QStringList &args) {
+            QProcess process;
+            process.setProgram(QStandardPaths::findExecutable(program));
+            process.setArguments(args);
+            process.start();
+            process.waitForFinished(60000);
+            return QString::fromUtf8(process.readAllStandardError())
+                   + QString::fromUtf8(process.readAllStandardOutput());
+        };
+        QTemporaryDir dir;
+        const QByteArray png = QByteArray::fromBase64(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg==");
+        QVERIFY(!png.isEmpty());
+        // A one-second tone: shorter than the three-second loop, so the
+        // render only covers the loop if the track really loops.
+        const QString track = dir.filePath("store-tone.wav");
+        run("ffmpeg", {"-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-c:a", "pcm_s16le", track});
+        QVERIFY(QFileInfo::exists(track));
+
+        FakePicker picker;
+        Backend backend(&picker, dir.path());
+        backend.loadPlaylist();
+        QVERIFY(write(dir.filePath("photo.png"), png));
+        picker.select({QUrl::fromLocalFile(dir.filePath("photo.png"))});
+        QCOMPARE(backend.items().size(), 1);
+        backend.setItemDuration(0, 3);
+        backend.setBackgroundTrack(track);
+        QCOMPARE(backend.backgroundTrack(), track);
+
+        backend.render();
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.rendering() && QFileInfo::exists(dir.filePath("loop.mp4")), 60000);
+        QVERIFY(backend.statusText() != QString("Rendering failed. Check the files can be read by ffmpeg."));
+
+        const QString loop = dir.filePath("loop.mp4");
+        // Still the loop's length, with an audio stream in it.
+        const double duration = run("ffprobe", {"-v", "error", "-show_entries", "format=duration", "-of",
+                                                "default=noprint_wrappers=1:nokey=1", loop})
+                                    .trimmed()
+                                    .toDouble();
+        QVERIFY2(duration > 2.5 && duration < 3.5, qPrintable(QString("duration %1").arg(duration)));
+        const QString probe = run("ffprobe", Backend::probeArgs(loop));
+        QVERIFY(probe.contains("codec_type=audio"));
+        // And it is no longer the silent track a photo segment carries:
+        // the mixed tone measures well above silence.
+        const QString measured = run("ffmpeg", {"-i", loop, "-af", "volumedetect", "-f", "null", "-"});
+        static const QRegularExpression meanPattern(R"(mean_volume: ([-\d.]+) dB)");
+        const auto mean = meanPattern.match(measured);
+        QVERIFY2(mean.hasMatch(), qPrintable(measured.right(600)));
+        QVERIFY2(mean.captured(1).toDouble() > -50.0, qPrintable(measured.right(600)));
+    }
+
     void transitionSettingsPersistPerPlaylist() {
         QTemporaryDir dir;
         FakePicker picker;
@@ -898,6 +1069,140 @@ private slots:
         QVERIFY(server.urlForRoute("/loop.mp4").isEmpty());
         const QByteArray gone = exchange(windowUrl, "GET /loop.mp4 HTTP/1.1\r\nHost: x\r\n\r\n");
         QVERIFY(gone.startsWith("HTTP/1.1 404"));
+    }
+
+    void tvVolumeStateParsesAndPersists() {
+        // The wire shapes: volume clamped to 0..100, mute as 1/0.
+        QCOMPARE(Backend::normalizedVolume(-5), 0);
+        QCOMPARE(Backend::normalizedVolume(42), 42);
+        QCOMPARE(Backend::normalizedVolume(150), 100);
+        QVERIFY(Backend::setVolumeInner(42).contains("<DesiredVolume>42</DesiredVolume>"));
+        QVERIFY(Backend::setVolumeInner(999).contains("<DesiredVolume>100</DesiredVolume>"));
+        QVERIFY(Backend::setMuteInner(true).contains("<DesiredMute>1</DesiredMute>"));
+        QVERIFY(Backend::setMuteInner(false).contains("<DesiredMute>0</DesiredMute>"));
+        QCOMPARE(Backend::volumeFromXml("<CurrentVolume>73</CurrentVolume>"), 73);
+        QCOMPARE(Backend::volumeFromXml("<CurrentVolume>140</CurrentVolume>"), 100);
+        QCOMPARE(Backend::volumeFromXml("<somethingElse>1</somethingElse>"), -1);
+        QVERIFY(Backend::muteFromXml("<CurrentMute>1</CurrentMute>"));
+        QVERIFY(Backend::muteFromXml("<CurrentMute>true</CurrentMute>"));
+        QVERIFY(!Backend::muteFromXml("<CurrentMute>0</CurrentMute>"));
+        QVERIFY(!Backend::muteFromXml("<CurrentMute>false</CurrentMute>"));
+        QVERIFY(!Backend::muteFromXml("<CurrentVolume>73</CurrentVolume>"));
+
+        // The envelope names the service it is really talking to.
+        const QString envelope = QString::fromUtf8(Backend::soapEnvelope(
+            "SetVolume", Backend::setVolumeInner(42), QStringLiteral("urn:schemas-upnp-org:service:RenderingControl:1")));
+        QVERIFY(envelope.contains("xmlns:u=\"urn:schemas-upnp-org:service:RenderingControl:1\""));
+        QVERIFY(!envelope.contains("AVTransport"));
+
+        // A description offers both control URLs, each under its own path.
+        const QByteArray description =
+            "<?xml version=\"1.0\"?><root xmlns=\"urn:schemas-upnp-org:device-1-0\"><device>"
+            "<deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>"
+            "<friendlyName>Living Room</friendlyName><modelName>UN43NU7100</modelName>"
+            "<serviceList><service>"
+            "<serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>"
+            "<controlURL>/upnp/control/AVTransport1</controlURL></service><service>"
+            "<serviceType>urn:schemas-upnp-org:service:RenderingControl:1</serviceType>"
+            "<controlURL>/upnp/control/RenderingControl1</controlURL>"
+            "</service></serviceList></device></root>";
+        QString name, model, control, renderingControl;
+        QVERIFY(Backend::parseDescription(description, &name, &model, &control, &renderingControl));
+        QCOMPARE(name, QString("Living Room"));
+        QCOMPARE(control, QString("/upnp/control/AVTransport1"));
+        QCOMPARE(renderingControl, QString("/upnp/control/RenderingControl1"));
+        // The old three-out form still extracts the transport control.
+        QVERIFY(Backend::parseDescription(description, &name, &model, &control));
+        QCOMPARE(control, QString("/upnp/control/AVTransport1"));
+
+        // The state itself: set, clamped, saved by description URL, and
+        // restored on the next load for the same TV only.
+        QTemporaryDir dir;
+        const QString url = "http://127.0.0.1:9197/dmr";
+        {
+            Backend backend(nullptr, dir.path());
+            backend.loadPlaylist();
+            backend.addTvDescriptionUrl(url);
+            QCOMPARE(backend.tvs().first().toMap().value("volume").toInt(), -1);
+            backend.setTvVolume(0, 150);
+            QCOMPARE(backend.tvs().first().toMap().value("volume").toInt(), 100);
+            backend.setTvVolume(0, 42);
+            backend.setTvMuted(0, true);
+            QCOMPARE(backend.tvs().first().toMap().value("volume").toInt(), 42);
+            QVERIFY(backend.tvs().first().toMap().value("muted").toBool());
+            backend.setTvMuted(0, false);
+            QVERIFY(!backend.tvs().first().toMap().value("muted").toBool());
+            backend.setTvMuted(0, true);
+        }
+        {
+            Backend reloaded(nullptr, dir.path());
+            reloaded.loadPlaylist();
+            reloaded.addTvDescriptionUrl(url);
+            QCOMPARE(reloaded.tvs().first().toMap().value("volume").toInt(), 42);
+            QVERIFY(reloaded.tvs().first().toMap().value("muted").toBool());
+            // A different TV has no saved volume of its own.
+            reloaded.addTvDescriptionUrl("http://127.0.0.1:9198/dmr");
+            QCOMPARE(reloaded.tvs().at(1).toMap().value("volume").toInt(), -1);
+            QVERIFY(!reloaded.tvs().at(1).toMap().value("muted").toBool());
+            // Out-of-range rows change nothing.
+            reloaded.setTvVolume(9, 10);
+            reloaded.setTvMuted(-1, true);
+            QCOMPARE(reloaded.tvs().first().toMap().value("volume").toInt(), 42);
+        }
+    }
+
+    void tvVolumeIsRestoredWhenTheTvReconnects() {
+        QTemporaryDir dir;
+        {
+            Backend setup(nullptr, dir.path());
+            setup.loadPlaylist();
+            setup.addTextSlide("Sale", "Half price today", 6);
+        }
+        QVERIFY(write(dir.filePath("loop.mp4"), "rendered-loop-bytes"));
+        FakeTv tv;
+        QVERIFY(tv.start());
+        QCOMPARE(tv.volume, 30);
+
+        // First visit: the TV reports its own volume, the user chooses
+        // another, and the choice is heard (and saved) at once.
+        {
+            Backend backend(nullptr, dir.path());
+            backend.loadPlaylist();
+            backend.setTvDescriptionUrl(tv.descriptionUrl());
+            QTRY_COMPARE_WITH_TIMEOUT(backend.tvs().first().toMap().value("volume").toInt(), 30, 8000);
+            backend.setTvVolume(0, 35);
+            backend.setTvMuted(0, true);
+            QTRY_VERIFY_WITH_TIMEOUT(tv.volume == 35 && tv.muted, 8000);
+        }
+
+        // The TV is turned up by hand while Loop is away…
+        tv.volume = 77;
+        tv.muted = false;
+        tv.actions.clear();
+
+        // …and reconnecting puts the saved volume and mute back, before
+        // the loop starts.
+        Backend backend(nullptr, dir.path());
+        backend.loadPlaylist();
+        backend.setTvDescriptionUrl(tv.descriptionUrl());
+        QCOMPARE(backend.tvs().first().toMap().value("volume").toInt(), 35);
+        QVERIFY(backend.tvs().first().toMap().value("muted").toBool());
+        backend.startSignage();
+        QTRY_VERIFY_WITH_TIMEOUT(tv.actions.contains("Play"), 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(backend.signageActive(), 8000);
+        QCOMPARE(tv.volume, 35);
+        QVERIFY(tv.muted);
+        const int playAt = tv.actions.indexOf("Play");
+        QVERIFY(tv.actions.indexOf("SetVolume") >= 0 && tv.actions.indexOf("SetVolume") < playAt);
+        QVERIFY(tv.actions.indexOf("SetMute") >= 0 && tv.actions.indexOf("SetMute") < playAt);
+
+        // Moving the slider while signage plays is heard on the TV now.
+        backend.setTvVolume(0, 60);
+        backend.setTvMuted(0, false);
+        QTRY_VERIFY_WITH_TIMEOUT(tv.volume == 60 && !tv.muted, 8000);
+
+        backend.stopSignage();
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.signageActive(), 8000);
     }
 
     void signageCastsToFakeTvAndStops() {
@@ -1689,6 +1994,38 @@ private slots:
         QVERIFY(QMetaObject::invokeMethod(watchCheck, "toggle"));
         QVERIFY(QMetaObject::invokeMethod(watchCheck, "toggled"));
         QTRY_VERIFY(!backend.watchFolderEnabled());
+
+        // The background track row: choosing goes through the picker, the
+        // label names the file, and Remove clears it again.
+        auto *trackButton = item(window->contentItem(), "backgroundTrackButton");
+        QVERIFY(trackButton);
+        QVERIFY(QMetaObject::invokeMethod(trackButton, "clicked"));
+        QTRY_VERIFY(picker.audioOpened);
+        picker.selectAudio(dir.filePath("store.mp3"));
+        QTRY_COMPARE(backend.backgroundTrack(), dir.filePath("store.mp3"));
+        auto *trackLabel = item(window->contentItem(), "backgroundTrackLabel");
+        QVERIFY(trackLabel);
+        QTRY_VERIFY(trackLabel->property("text").toString().contains("store.mp3"));
+        auto *clearTrackButton = item(window->contentItem(), "clearBackgroundTrackButton");
+        QVERIFY(clearTrackButton);
+        QVERIFY(QMetaObject::invokeMethod(clearTrackButton, "clicked"));
+        QTRY_VERIFY(backend.backgroundTrack().isEmpty());
+
+        // The TV's volume slider shows what the TV reported, moving it is
+        // heard on the TV, and Mute follows the same way.
+        auto *volumeSlider = item(window->contentItem(), "tvVolumeSlider");
+        QVERIFY(volumeSlider);
+        QTRY_COMPARE(volumeSlider->property("value").toInt(), 30);
+        volumeSlider->setProperty("value", 55.0);
+        QVERIFY(QMetaObject::invokeMethod(volumeSlider, "moved"));
+        QTRY_COMPARE(backend.tvs().first().toMap().value("volume").toInt(), 55);
+        QTRY_COMPARE(tv.volume, 55);
+        auto *muteCheck = item(window->contentItem(), "tvMuteCheck");
+        QVERIFY(muteCheck);
+        QVERIFY(QMetaObject::invokeMethod(muteCheck, "toggle"));
+        QVERIFY(QMetaObject::invokeMethod(muteCheck, "toggled"));
+        QTRY_VERIFY(backend.tvs().first().toMap().value("muted").toBool());
+        QTRY_VERIFY(tv.muted);
 
         auto *stopButton = item(window->contentItem(), "stopButton");
         QVERIFY(stopButton);

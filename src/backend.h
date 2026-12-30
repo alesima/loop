@@ -54,6 +54,7 @@ class Backend : public QObject {
     Q_PROPERTY(bool scheduleActiveNow READ scheduleActiveNow NOTIFY scheduleChanged)
     Q_PROPERTY(bool signageWanted READ signageWanted NOTIFY scheduleChanged)
     Q_PROPERTY(bool waitingForSchedule READ waitingForSchedule NOTIFY scheduleChanged)
+    Q_PROPERTY(QString backgroundTrack READ backgroundTrack NOTIFY settingsChanged)
     Q_PROPERTY(QVariantList profiles READ profiles NOTIFY profilesChanged)
     Q_PROPERTY(QStringList profileNames READ profileNames NOTIFY profilesChanged)
     Q_PROPERTY(QString currentProfileId READ currentProfileId NOTIFY profilesChanged)
@@ -108,6 +109,7 @@ public:
     void setScheduleEndMinute(int minute);
     QVariantList scheduleDays() const;
     bool scheduleActiveNow() const { return m_scheduleActiveNow; }
+    QString backgroundTrack() const;
 
     QVariantList profiles() const { return m_profilesCache; }
     QStringList profileNames() const;
@@ -142,8 +144,9 @@ public:
     Q_INVOKABLE void checkClockRefresh();
     void rendererState(const QUrl &descriptionUrl, const std::function<void(const QString &)> &done);
     void stopRenderer(const QUrl &descriptionUrl, const std::function<void(bool)> &done);
-    void fetchDescription(const QUrl &url,
-                          const std::function<void(bool, const QString &, const QString &, const QString &)> &done);
+    void fetchDescription(
+        const QUrl &url,
+        const std::function<void(bool, const QString &, const QString &, const QString &, const QString &)> &done);
 
     Q_INVOKABLE void addMedia();
     Q_INVOKABLE void addTextSlide(const QString &title, const QString &text, int duration);
@@ -195,6 +198,15 @@ public:
     static bool uninstallServiceUnit(const QString &configHome, const QString &systemctl,
                                      QString *error = nullptr);
     static ServiceInfo serviceStatus(const QString &configHome, const QString &systemctl);
+    // The profile's background audio track: an audio file mixed over the
+    // whole rendered loop (empty = the videos' own sound, as before).
+    Q_INVOKABLE void chooseBackgroundTrack();
+    Q_INVOKABLE void setBackgroundTrack(const QString &path);
+    // Per-TV volume and mute (RenderingControl), persisted by description
+    // URL and applied again whenever that TV is connected to.
+    Q_INVOKABLE void setTvVolume(int index, int volume);
+    Q_INVOKABLE void setTvMuted(int index, bool muted);
+    Q_INVOKABLE void refreshTvVolume(int index);
 
     // Pure helpers, tested without any device or running ffmpeg.
     static QString kindForPath(const QString &path);
@@ -237,15 +249,36 @@ public:
                                        int h);
     static QString concatListText(const QStringList &segments);
     static QStringList rotationArgs(const QString &loopPath, const QString &outPath, double offsetSec);
+    // Whether a path names a supported background-track audio file. Kept
+    // apart from kindForPath so an mp3 dropped in a watch folder is still
+    // not a playlist item.
+    static bool isAudioPath(const QString &path);
+    // The fade applied at both edges of the background track so the loop
+    // point never clicks or blasts: one second, halved on very short loops.
+    static double backgroundFadeSeconds(double loopDuration);
+    // Mix the track, looped until it covers the loop and trimmed to it,
+    // over the joined loop's own audio; the video is copied through.
+    static QStringList backgroundMixArgs(const QString &loopPath, const QString &trackPath, double loopDuration,
+                                         const QString &out);
     static QString fontFile(bool bold);
     static QString mimeForUrl(const QUrl &url);
     static QString protocolInfoFor(const QUrl &url, const QString &mimeOverride = {},
                                    const QString &features = "*");
     static QString didlMetadata(const QString &title, const QUrl &url, const QString &mimeOverride = {},
                                 const QString &features = "*");
-    static QByteArray soapEnvelope(const QString &action, const QString &inner);
+    static QByteArray soapEnvelope(const QString &action, const QString &inner,
+                                   const QString &serviceNamespace =
+                                       QStringLiteral("urn:schemas-upnp-org:service:AVTransport:1"));
     static QString setUriInner(const QUrl &url, const QString &metadata);
-    static bool parseDescription(const QByteArray &xml, QString *name, QString *model, QString *control);
+    static bool parseDescription(const QByteArray &xml, QString *name, QString *model, QString *control,
+                                 QString *renderingControl = nullptr);
+    // RenderingControl volume helpers: numbers are 0..100 on the wire, and
+    // mute is 1/0. volumeFromXml is -1 when the reply carries no volume.
+    static int normalizedVolume(int volume);
+    static QString setVolumeInner(int volume);
+    static QString setMuteInner(bool muted);
+    static int volumeFromXml(const QByteArray &xml);
+    static bool muteFromXml(const QByteArray &xml);
     static QString transportStateFromXml(const QByteArray &xml);
     static double relTimeToSeconds(const QString &relTime);
     static QString secondsToRelTime(double seconds);
@@ -318,15 +351,26 @@ private:
         bool kenBurns = true;
         QString watchFolder;
         bool watchFolderEnabled = false;
+        QString backgroundTrack; // audio file mixed over the loop; empty = none
         bool dirty = true; // a rendered loop.mp4 is not current for these items/settings
     };
     struct Tv {
         QString name;
         QString model;
         QString descriptionUrl;
-        QString controlUrl;
+        QString controlUrl; // AVTransport
+        QString renderingControlUrl; // RenderingControl, for volume and mute
         bool chosen = false;
         QString profileId; // the profile this TV shows; empty until assigned
+        int volume = -1; // last known or saved volume, 0..100; -1 = unknown
+        bool muted = false;
+    };
+    // The volume a user asked for on one TV, keyed by its description URL
+    // like the profile assignment, so a reconnect restores it.
+    struct SavedVolume {
+        int volume = -1;
+        bool muted = false;
+        bool has = false;
     };
     struct Job {
         QStringList args;
@@ -374,8 +418,15 @@ private:
     QString uniqueProfileName(const QString &base, const QString &ignoreProfileId) const;
     QString resolvedProfileId(const Tv &tv) const;
     void applyTvProfileAssignments();
+    void applySavedVolume(Tv &tv) const;
+    void applySavedTvVolumes();
+    // Sends the TV's saved volume and mute over RenderingControl, in that
+    // order, and calls done afterwards whatever the TV answered: a TV
+    // without the service must never block the cast that follows.
+    void applyTvVolume(const Tv &tv, const std::function<void()> &done);
     QStringList neededProfileIds() const;
-    void soapCall(const QString &controlUrl, const QString &action, const QString &inner, ReplyCallback callback);
+    void soapCall(const QString &controlUrl, const QString &action, const QString &inner, ReplyCallback callback,
+                  const QString &service = QStringLiteral("AVTransport:1"));
     void httpGet(const QUrl &url, ReplyCallback callback);
     void probeMime(const QUrl &url, const std::function<void(const QString &, const QString &)> &done);
     void finishScan();
@@ -460,6 +511,7 @@ private:
     // The TV-to-profile assignment, keyed by each TV's description URL so
     // it survives rescans and restarts of the app.
     QMap<QString, QString> m_tvProfiles;
+    QMap<QString, SavedVolume> m_tvVolumes; // by description URL, like m_tvProfiles
     QVariantList m_itemsCache; // the current profile's items, as QML sees them
     QVector<Tv> m_tvs;
     QVariantList m_tvsCache;

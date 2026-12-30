@@ -97,6 +97,29 @@ PortalFileFilters mediaFilters() {
     };
 }
 
+PortalFileFilter audioFilter() {
+    return {
+        QCoreApplication::translate("PortalFilePicker", "Audio files"),
+        {
+            {1, QStringLiteral("audio/*")},
+            {0, QStringLiteral("*.aac")},
+            {0, QStringLiteral("*.flac")},
+            {0, QStringLiteral("*.m4a")},
+            {0, QStringLiteral("*.mp3")},
+            {0, QStringLiteral("*.ogg")},
+            {0, QStringLiteral("*.opus")},
+            {0, QStringLiteral("*.wav")},
+        },
+    };
+}
+
+PortalFileFilters audioFilters() {
+    return {
+        audioFilter(),
+        {QCoreApplication::translate("PortalFilePicker", "All files"), {{0, QStringLiteral("*")}}},
+    };
+}
+
 QString portalToken() {
     return QStringLiteral("loop_%1").arg(QRandomGenerator::global()->generate());
 }
@@ -142,6 +165,18 @@ void PortalFilePicker::openFolder() {
     options.insert(QStringLiteral("current_folder"), portalPathBytes(defaultFolder()));
 
     requestFile(QStringLiteral("OpenFile"), tr("Open Folder"), options, Action::Folder);
+}
+
+void PortalFilePicker::openAudio() {
+    QVariantMap options;
+    options.insert(QStringLiteral("accept_label"), tr("Open"));
+    options.insert(QStringLiteral("modal"), true);
+    options.insert(QStringLiteral("multiple"), false);
+    options.insert(QStringLiteral("current_folder"), portalPathBytes(defaultFolder()));
+    options.insert(QStringLiteral("filters"), QVariant::fromValue(audioFilters()));
+    options.insert(QStringLiteral("current_filter"), QVariant::fromValue(audioFilter()));
+
+    requestFile(QStringLiteral("OpenFile"), tr("Open Audio Files"), options, Action::Audio);
 }
 
 bool PortalFilePicker::connectToRequestPath(const QString &path) {
@@ -249,10 +284,14 @@ void PortalFilePicker::handleResponse(uint response, const QVariantMap &results)
     if (uris.isEmpty())
         return;
 
-    if (action == Action::Folder) {
+    if (action == Action::Folder || action == Action::Audio) {
         const QString path = QUrl(uris.first()).toLocalFile();
-        if (!path.isEmpty())
-            emit folderSelected(path);
+        if (!path.isEmpty()) {
+            if (action == Action::Folder)
+                emit folderSelected(path);
+            else
+                emit audioSelected(path);
+        }
         return;
     }
     if (action != Action::Open)

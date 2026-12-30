@@ -16,9 +16,11 @@ public:
 
     virtual void openMedia() = 0;
     virtual void openFolder() {}
+    virtual void openAudio() {}
 
 signals:
     void mediaSelected(const QList<QUrl> &urls);
     void folderSelected(const QString &path);
+    void audioSelected(const QString &path);
     void failed(const QString &message);
 };

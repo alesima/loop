@@ -43,7 +43,12 @@ stream; Loop renders a playlist into a stream worth leaving on all day.
    progress bar covers the join as well as the segments. Each profile
    renders to its own file (`loop.mp4` for Default, `loop-profile-<n>.mp4`
    for the rest); **Start signage** renders any assigned profile whose
-   loop is stale before casting.
+   loop is stale before casting. A profile may also carry a **Background
+   track** (an audio file, chosen per profile): it is looped to cover the
+   whole loop, faded in and out at the edges so the wrap never clicks or
+   blasts, limited so the mix never clips, and mixed over the items' own
+   sound in the render. With no track chosen, the videos' audio is kept
+   exactly as it was.
 3. **Serve + cast.** A small HTTP server in Loop serves each rendered file
    with byte ranges on port 18080, at its own URL (`/loop.mp4`,
    `/loop-profile-<n>.mp4`, …); Loop finds TVs on the network (SSDP, then a
@@ -62,7 +67,11 @@ stream; Loop renders a playlist into a stream worth leaving on all day.
    — 0 means whenever the text changes), it re-renders just those slides
    into a staged file beside the playing loop and serves that file at the
    next natural replay of that profile, so the clock catches up without
-   interrupting playback mid-loop.
+   interrupting playback mid-loop. Each TV's row also carries its own
+   **Volume** slider and **Mute** switch (DLNA RenderingControl): the
+   level is remembered by the TV's address, heard at once when moved,
+   and restored on that TV every time Loop connects to it — a TV whose
+   volume was never touched here keeps whatever it had.
 4. **Watch folder (optional).** Pick a folder with **Choose folder** and
    Loop watches it for the profile in view: a photo or video dropped in
    joins the end of that profile's playlist, one deleted from the folder
@@ -126,8 +135,9 @@ the TV's call — the render normalizes everything it can (see below).
 1. Pick a profile under **Playlist profile** (or create one with
    **New profile**), then **Add media** and/or **Add text slide** and/or
    **Add clock slide** (`Ctrl+O` / `Ctrl+T` / `Ctrl+Shift+T`).
-2. Optionally pick 720p or 1080p, a fade under **Transition**, and whether
-   photos drift (**Ken Burns**, per photo in the list too), then
+2. Optionally pick 720p or 1080p, a fade under **Transition**, whether
+   photos drift (**Ken Burns**, per photo in the list too), and a
+   **Background track** to play under the whole loop, then
    **Render loop**. The rendered loop plays as a preview in the window
    (play/pause and scrub, muted) so text, color, and order can be checked
    before anything reaches a TV; the preview follows the profile in view,
@@ -180,6 +190,11 @@ assigns that one TV to the named profile.
   or assign the TV to a profile that has a playlist.
 - **"A playlist file is missing: …"** A file in the playlist was moved or
   deleted. Remove it from the list (it is marked *Missing*) or put it back.
+  The same message names a background track that was moved or deleted:
+  choose it again, or remove it with **Background track → Remove**.
+- **The Volume slider stays grey.** That TV does not offer DLNA
+  RenderingControl volume, so Loop cannot read or set it; the TV's own
+  remote still can, and signage plays either way.
 - **"No font was found to draw text slides."** Install a Sans font with a
   Bold face (e.g. `noto-fonts` or `ttf-dejavu`).
 - **A clock slide shows an old time.** A clock updates when the loop next

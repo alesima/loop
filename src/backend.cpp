@@ -1,5 +1,6 @@
 #include "backend.h"
 
+#include <QColor>
 #include <QDateTime>
 #include <algorithm>
 #include <cmath>
@@ -982,6 +983,14 @@ void Backend::loadPlaylist() {
             item.kenBurns = object.value("kenBurns").toBool(true);
             item.kenBurnsDirection = normalizedKenBurnsDirection(object.value("kenBurnsDirection").toString());
             item.fromWatch = object.value("watch").toBool();
+            // A slide saved before styles existed has none of these keys
+            // and keeps the one look they all had.
+            item.slideBackground =
+                Backend::normalizedSlideColor(object.value("slideBackground").toString(), "#14171d");
+            item.slideTextColor =
+                Backend::normalizedSlideColor(object.value("slideTextColor").toString(), "#ffffff");
+            item.slideScale = Backend::normalizedSlideScale(object.value("slideScale").toInt(100));
+            item.slideLayout = Backend::normalizedSlideLayout(object.value("slideLayout").toString());
             if (item.kind == "image" || item.kind == "video" || item.kind == "text" || item.kind == "clock")
                 items.append(item);
         }
@@ -994,6 +1003,29 @@ void Backend::loadPlaylist() {
         profile.fadeSeconds = qBound(0.0, object.value("fadeSeconds").toDouble(1.0), 5.0);
         profile.kenBurns = object.value("kenBurns").toBool(true);
         profile.items = parseItems(object.value("items").toArray());
+        // The last style used, saved beside the items. A playlist saved
+        // before it existed recovers it from the last slide in the list,
+        // which is the style its newest slide was styled with.
+        if (object.contains("slideBackground") || object.contains("slideTextColor")
+            || object.contains("slideScale") || object.contains("slideLayout")) {
+            profile.lastSlideBackground =
+                Backend::normalizedSlideColor(object.value("slideBackground").toString(), "#14171d");
+            profile.lastSlideTextColor =
+                Backend::normalizedSlideColor(object.value("slideTextColor").toString(), "#ffffff");
+            profile.lastSlideScale = Backend::normalizedSlideScale(object.value("slideScale").toInt(100));
+            profile.lastSlideLayout = Backend::normalizedSlideLayout(object.value("slideLayout").toString());
+        } else {
+            for (int i = profile.items.size() - 1; i >= 0; --i) {
+                const Item &item = profile.items.at(i);
+                if (item.kind == "text" || item.kind == "clock") {
+                    profile.lastSlideBackground = item.slideBackground;
+                    profile.lastSlideTextColor = item.slideTextColor;
+                    profile.lastSlideScale = item.slideScale;
+                    profile.lastSlideLayout = item.slideLayout;
+                    break;
+                }
+            }
+        }
         profile.watchFolder = cleanWatchPath(object.value("watchFolder").toString());
         profile.watchFolderEnabled = object.value("watchFolderEnabled").toBool();
         if (profile.watchFolder.isEmpty())
@@ -1098,7 +1130,11 @@ void Backend::savePlaylist() {
                                      {"duration", item.duration},
                                      {"kenBurns", item.kenBurns},
                                      {"kenBurnsDirection", item.kenBurnsDirection},
-                                     {"watch", item.fromWatch}});
+                                     {"watch", item.fromWatch},
+                                     {"slideBackground", item.slideBackground},
+                                     {"slideTextColor", item.slideTextColor},
+                                     {"slideScale", item.slideScale},
+                                     {"slideLayout", item.slideLayout}});
         }
         profiles.append(QJsonObject{{"id", profile.id},
                                     {"name", profile.name},
@@ -1107,7 +1143,11 @@ void Backend::savePlaylist() {
                                     {"kenBurns", profile.kenBurns},
                                     {"watchFolder", profile.watchFolder},
                                     {"watchFolderEnabled", profile.watchFolderEnabled},
-                                    {"backgroundTrack", profile.backgroundTrack}});
+                                    {"backgroundTrack", profile.backgroundTrack},
+                                    {"slideBackground", profile.lastSlideBackground},
+                                    {"slideTextColor", profile.lastSlideTextColor},
+                                    {"slideScale", profile.lastSlideScale},
+                                    {"slideLayout", profile.lastSlideLayout}});
     }
     // Assignments to profiles that no longer exist are dropped with them.
     QJsonObject assignments;
@@ -1147,6 +1187,9 @@ void Backend::rebuildProfilesCache() {
     }
     m_profilesCache = cache;
     emit profilesChanged();
+    // The last-styled values belong to whichever profile is current, so a
+    // profile rebuild (a load, a switch, a rename) is when they can move.
+    emit slideStyleChanged();
 }
 
 QStringList Backend::profileNames() const {
@@ -1159,6 +1202,38 @@ QStringList Backend::profileNames() const {
 QString Backend::currentProfileName() const {
     const Profile *current = currentProfile();
     return current ? current->name : QString();
+}
+
+QString Backend::lastSlideBackground() const {
+    const Profile *current = currentProfile();
+    return current ? current->lastSlideBackground : QStringLiteral("#14171d");
+}
+
+QString Backend::lastSlideTextColor() const {
+    const Profile *current = currentProfile();
+    return current ? current->lastSlideTextColor : QStringLiteral("#ffffff");
+}
+
+int Backend::lastSlideScale() const {
+    const Profile *current = currentProfile();
+    return current ? current->lastSlideScale : 100;
+}
+
+QString Backend::lastSlideLayout() const {
+    const Profile *current = currentProfile();
+    return current ? current->lastSlideLayout : QStringLiteral("center");
+}
+
+void Backend::rememberSlideStyle(const QString &slideBackground, const QString &slideTextColor, int slideScale,
+                                 const QString &slideLayout) {
+    Profile *current = currentProfile();
+    if (!current)
+        return;
+    current->lastSlideBackground = normalizedSlideColor(slideBackground, current->lastSlideBackground);
+    current->lastSlideTextColor = normalizedSlideColor(slideTextColor, current->lastSlideTextColor);
+    current->lastSlideScale = normalizedSlideScale(slideScale);
+    current->lastSlideLayout = normalizedSlideLayout(slideLayout);
+    emit slideStyleChanged();
 }
 
 int Backend::currentProfileIndex() const {
@@ -1338,6 +1413,12 @@ void Backend::rebuildItemsCache() {
         cache.append(QVariantMap{{"kind", item.kind},
                                  {"title", title},
                                  {"text", text},
+                                 // The words as stored, for the edit dialogs:
+                                 // "title"/"text" above are what the list
+                                 // shows, which for a slide with no title is
+                                 // its first line again.
+                                 {"rawTitle", item.title},
+                                 {"rawText", item.text},
                                  {"path", item.path},
                                  {"timeFormat", item.timeFormat},
                                  {"dateFormat", item.dateFormat},
@@ -1346,6 +1427,10 @@ void Backend::rebuildItemsCache() {
                                  {"kenBurns", item.kenBurns},
                                  {"kenBurnsDirection", item.kenBurnsDirection},
                                  {"watch", item.fromWatch},
+                                 {"slideBackground", item.slideBackground},
+                                 {"slideTextColor", item.slideTextColor},
+                                 {"slideScale", item.slideScale},
+                                 {"slideLayout", item.slideLayout},
                                  {"missing", item.kind != "text" && item.kind != "clock"
                                                && !QFileInfo::exists(item.path)}});
     }
@@ -1465,6 +1550,13 @@ void Backend::addMediaUrls(const QList<QUrl> &urls) {
 }
 
 void Backend::addTextSlide(const QString &title, const QString &text, int duration) {
+    addTextSlide(title, text, duration, lastSlideBackground(), lastSlideTextColor(), lastSlideScale(),
+                 lastSlideLayout());
+}
+
+void Backend::addTextSlide(const QString &title, const QString &text, int duration,
+                           const QString &slideBackground, const QString &slideTextColor, int slideScale,
+                           const QString &slideLayout) {
     if (title.trimmed().isEmpty() && text.trimmed().isEmpty())
         return;
     Item item;
@@ -1472,7 +1564,12 @@ void Backend::addTextSlide(const QString &title, const QString &text, int durati
     item.title = title.trimmed();
     item.text = text.trimmed();
     item.duration = qBound(2, duration, 600);
+    item.slideBackground = normalizedSlideColor(slideBackground, "#14171d");
+    item.slideTextColor = normalizedSlideColor(slideTextColor, "#ffffff");
+    item.slideScale = normalizedSlideScale(slideScale);
+    item.slideLayout = normalizedSlideLayout(slideLayout);
     currentItems().append(item);
+    rememberSlideStyle(item.slideBackground, item.slideTextColor, item.slideScale, item.slideLayout);
     markCurrentDirty();
     rebuildItemsCache();
     savePlaylist();
@@ -1481,6 +1578,13 @@ void Backend::addTextSlide(const QString &title, const QString &text, int durati
 }
 
 void Backend::addClockSlide(const QString &timeFormat, const QString &dateFormat, int duration, int refreshSec) {
+    addClockSlide(timeFormat, dateFormat, duration, refreshSec, lastSlideBackground(), lastSlideTextColor(),
+                  lastSlideScale(), lastSlideLayout());
+}
+
+void Backend::addClockSlide(const QString &timeFormat, const QString &dateFormat, int duration, int refreshSec,
+                            const QString &slideBackground, const QString &slideTextColor, int slideScale,
+                            const QString &slideLayout) {
     Item item;
     item.kind = "clock";
     item.timeFormat = timeFormat.trimmed();
@@ -1489,12 +1593,84 @@ void Backend::addClockSlide(const QString &timeFormat, const QString &dateFormat
         item.timeFormat = QStringLiteral("HH:mm");
     item.refreshSec = qBound(0, refreshSec, 86400);
     item.duration = qBound(2, duration, 600);
+    item.slideBackground = normalizedSlideColor(slideBackground, "#14171d");
+    item.slideTextColor = normalizedSlideColor(slideTextColor, "#ffffff");
+    item.slideScale = normalizedSlideScale(slideScale);
+    item.slideLayout = normalizedSlideLayout(slideLayout);
     currentItems().append(item);
+    rememberSlideStyle(item.slideBackground, item.slideTextColor, item.slideScale, item.slideLayout);
     markCurrentDirty();
     rebuildItemsCache();
     savePlaylist();
     if (m_state == State::Error || m_state == State::Idle)
         setState(State::Idle);
+}
+
+void Backend::setTextSlide(int index, const QString &title, const QString &text, int duration,
+                           const QString &slideBackground, const QString &slideTextColor, int slideScale,
+                           const QString &slideLayout) {
+    if (index < 0 || index >= currentItems().size() || currentItems().at(index).kind != "text")
+        return;
+    if (title.trimmed().isEmpty() && text.trimmed().isEmpty())
+        return;
+    Item &item = currentItems()[index];
+    item.title = title.trimmed();
+    item.text = text.trimmed();
+    item.duration = qBound(2, duration, 600);
+    item.slideBackground = normalizedSlideColor(slideBackground, "#14171d");
+    item.slideTextColor = normalizedSlideColor(slideTextColor, "#ffffff");
+    item.slideScale = normalizedSlideScale(slideScale);
+    item.slideLayout = normalizedSlideLayout(slideLayout);
+    rememberSlideStyle(item.slideBackground, item.slideTextColor, item.slideScale, item.slideLayout);
+    markCurrentDirty();
+    rebuildItemsCache();
+    savePlaylist();
+}
+
+void Backend::setClockSlide(int index, const QString &timeFormat, const QString &dateFormat, int duration,
+                            int refreshSec, const QString &slideBackground, const QString &slideTextColor,
+                            int slideScale, const QString &slideLayout) {
+    if (index < 0 || index >= currentItems().size() || currentItems().at(index).kind != "clock")
+        return;
+    Item &item = currentItems()[index];
+    item.timeFormat = timeFormat.trimmed();
+    item.dateFormat = dateFormat.trimmed();
+    if (item.timeFormat.isEmpty() && item.dateFormat.isEmpty())
+        item.timeFormat = QStringLiteral("HH:mm");
+    item.refreshSec = qBound(0, refreshSec, 86400);
+    item.duration = qBound(2, duration, 600);
+    item.slideBackground = normalizedSlideColor(slideBackground, "#14171d");
+    item.slideTextColor = normalizedSlideColor(slideTextColor, "#ffffff");
+    item.slideScale = normalizedSlideScale(slideScale);
+    item.slideLayout = normalizedSlideLayout(slideLayout);
+    rememberSlideStyle(item.slideBackground, item.slideTextColor, item.slideScale, item.slideLayout);
+    markCurrentDirty();
+    rebuildItemsCache();
+    savePlaylist();
+}
+
+void Backend::setItemSlideStyle(int index, const QString &slideBackground, const QString &slideTextColor,
+                                int slideScale, const QString &slideLayout) {
+    if (index < 0 || index >= currentItems().size())
+        return;
+    Item &item = currentItems()[index];
+    if (item.kind != "text" && item.kind != "clock")
+        return;
+    const QString background = normalizedSlideColor(slideBackground, "#14171d");
+    const QString textColor = normalizedSlideColor(slideTextColor, "#ffffff");
+    const int scale = normalizedSlideScale(slideScale);
+    const QString layout = normalizedSlideLayout(slideLayout);
+    if (item.slideBackground == background && item.slideTextColor == textColor && item.slideScale == scale
+        && item.slideLayout == layout)
+        return;
+    item.slideBackground = background;
+    item.slideTextColor = textColor;
+    item.slideScale = scale;
+    item.slideLayout = layout;
+    rememberSlideStyle(item.slideBackground, item.slideTextColor, item.slideScale, item.slideLayout);
+    markCurrentDirty();
+    rebuildItemsCache();
+    savePlaylist();
 }
 
 void Backend::removeItem(int index) {
@@ -2369,18 +2545,87 @@ QStringList Backend::videoSegmentArgs(const QString &path, const QString &out, i
     return args;
 }
 
+QString Backend::normalizedSlideColor(const QString &color, const QString &fallback) {
+    // "#rrggbb" is what a playlist keeps; a named color and the ffmpeg
+    // spelling (0xrrggbb, as a hand-written playlist might carry) read the
+    // same. Anything QColor cannot name falls back.
+    const auto parse = [](const QString &value) {
+        QString text = value.trimmed();
+        if (text.startsWith(QStringLiteral("0x"), Qt::CaseInsensitive))
+            text = '#' + text.mid(2);
+        const QColor parsed(text);
+        return parsed.isValid() ? parsed.name(QColor::HexRgb) : QString();
+    };
+    const QString parsed = parse(color);
+    if (!parsed.isEmpty())
+        return parsed;
+    const QString parsedFallback = parse(fallback);
+    // Both unusable is a caller bug; the original ground is the last resort
+    // so the render still gets a color it can draw.
+    return parsedFallback.isEmpty() ? QStringLiteral("#14171d") : parsedFallback;
+}
+
+QString Backend::normalizedSlideLayout(const QString &layout) {
+    const QString lowered = layout.trimmed().toLower();
+    return lowered == "lower-third" || lowered == "lower_third" || lowered == "lowerthird"
+                   || lowered == "lower third" || lowered == "bottom"
+               ? QStringLiteral("lower-third")
+               : QStringLiteral("center");
+}
+
+int Backend::normalizedSlideScale(int scalePercent) {
+    return qBound(50, scalePercent, 200);
+}
+
 QStringList Backend::textSegmentArgs(const QString &out, const QString &titleFile, const QString &bodyFile,
                                      const QString &boldFont, const QString &regularFont, int duration, int w,
                                      int h) {
+    return textSegmentArgs(out, titleFile, bodyFile, boldFont, regularFont, duration, w, h, "#14171d",
+                           "#ffffff", 100, "center");
+}
+
+QStringList Backend::textSegmentArgs(const QString &out, const QString &titleFile, const QString &bodyFile,
+                                     const QString &boldFont, const QString &regularFont, int duration, int w,
+                                     int h, const QString &slideBackground, const QString &slideTextColor,
+                                     int slideScale, const QString &slideLayout, int bodyLines) {
+    const QString background = normalizedSlideColor(slideBackground, "#14171d");
+    const QString textColor = normalizedSlideColor(slideTextColor, "#ffffff");
+    const double factor = normalizedSlideScale(slideScale) / 100.0;
+    const int titleSize = qMax(8, qRound(54 * factor));
+    const int bodySize = qMax(8, qRound(34 * factor));
+    // The centered offsets and the lower-third band scale with the words,
+    // so a larger size keeps the same gaps instead of running into the
+    // other line; at 100% the centered offsets are exactly the ones slides
+    // always had. The band anchors each line by its own drawn height, so a
+    // multi-line body ends inside the frame instead of running off the
+    // bottom edge, and the title sits above the body's estimated height.
+    QString titleY;
+    QString bodyY;
+    if (normalizedSlideLayout(slideLayout) == "lower-third") {
+        const int lines = qMax(1, bodyLines);
+        const int margin = qRound(48 * factor);
+        const int bodyHeight = lines * bodySize + (lines - 1) * 10;
+        titleY = "h-text_h-" + QString::number(margin + bodyHeight + qRound(24 * factor));
+        bodyY = "h-text_h-" + QString::number(margin);
+    } else {
+        titleY = "(h/2)-" + QString::number(qRound(110 * factor));
+        bodyY = "(h/2)+" + QString::number(qRound(16 * factor));
+    }
+    const QString ffmpegBackground = "0x" + background.mid(1);
+    const QString ffmpegTextColor = "0x" + textColor.mid(1);
     const QString filter = "[0:v]drawtext=fontfile=" + filterEscape(boldFont)
                            + ":textfile=" + filterEscape(titleFile)
-                           + ":fontsize=54:fontcolor=white:x=(w-text_w)/2:y=(h/2)-110:line_spacing=8,"
-                             "drawtext=fontfile=" + filterEscape(regularFont)
+                           + ":fontsize=" + QString::number(titleSize)
+                           + ":fontcolor=" + ffmpegTextColor
+                           + ":x=(w-text_w)/2:y=" + titleY + ":line_spacing=8,"
+                           + "drawtext=fontfile=" + filterEscape(regularFont)
                            + ":textfile=" + filterEscape(bodyFile)
-                           + ":fontsize=34:fontcolor=white:x=(w-text_w)/2:y=(h/2)+16:line_spacing=10[v];"
-                             "[1:a]aresample=48000[a]";
+                           + ":fontsize=" + QString::number(bodySize)
+                           + ":fontcolor=" + ffmpegTextColor
+                           + ":x=(w-text_w)/2:y=" + bodyY + ":line_spacing=10[v];"
+                           + "[1:a]aresample=48000[a]";
     return {"-y", "-f", "lavfi", "-i",
-            "color=c=0x14171d:s=" + QString::number(w) + 'x' + QString::number(h) + ":r=30",
+            "color=c=" + ffmpegBackground + ":s=" + QString::number(w) + 'x' + QString::number(h) + ":r=30",
             "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
             "-t", QString::number(duration), "-filter_complex", filter, "-map", "[v]", "-map", "[a]",
             "-c:v", "libx264", "-profile:v", "main", "-level", "4.1", "-preset", "veryfast", "-crf", "20",
@@ -3120,7 +3365,8 @@ void Backend::buildSegments() {
             writeTextFile(titleFile, lines.value(0));
             writeTextFile(bodyFile, lines.value(1));
             args = textSegmentArgs(segment, titleFile, bodyFile, fontFile(true), fontFile(false),
-                                   item.duration, w, h);
+                                   item.duration, w, h, item.slideBackground, item.slideTextColor,
+                                   item.slideScale, item.slideLayout, lines.value(1).count('\n') + 1);
         }
         durations.append(effective);
         m_jobs.append(Job{args, i, effective});

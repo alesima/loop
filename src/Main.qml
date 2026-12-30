@@ -50,6 +50,17 @@ ApplicationWindow {
         }
         return 0;
     }
+    function slideLayoutIndex(layout) {
+        return layout === "lower-third" ? 1 : 0;
+    }
+    function slideLayoutAt(index) {
+        return index === 1 ? "lower-third" : "center";
+    }
+    // A typed color becomes a swatch only once it is a whole hex color;
+    // half-typed values stay transparent instead of warning on the binding.
+    function hexColorOrTransparent(text) {
+        return /^#([0-9a-fA-F]{6}|[0-9a-fA-F]{3})$/.test(text.trim()) ? text.trim() : "transparent";
+    }
     // Single-key shortcuts give way while a dialog with a text field is
     // open, or typing in its fields would fire them.
     readonly property bool typing: slideDialog.opened || profileDialog.opened || clockDialog.opened
@@ -64,8 +75,22 @@ ApplicationWindow {
         onActivated: (backend.signageActive || backend.waitingForSchedule) ? backend.stopSignage() : backend.startSignage()
     }
     Shortcut { sequence: "Ctrl+O"; onActivated: backend.addMedia() }
-    Shortcut { sequence: "Ctrl+T"; enabled: !win.typing; onActivated: slideDialog.open() }
-    Shortcut { sequence: "Ctrl+Shift+T"; enabled: !win.typing; onActivated: clockDialog.open() }
+    Shortcut {
+        sequence: "Ctrl+T"
+        enabled: !win.typing
+        onActivated: {
+            slideDialog.editingIndex = -1;
+            slideDialog.open();
+        }
+    }
+    Shortcut {
+        sequence: "Ctrl+Shift+T"
+        enabled: !win.typing
+        onActivated: {
+            clockDialog.editingIndex = -1;
+            clockDialog.open();
+        }
+    }
     Shortcut { sequence: "Ctrl+R"; onActivated: backend.scan() }
     Shortcut {
         sequence: "Delete"
@@ -441,6 +466,39 @@ ApplicationWindow {
                             focusPolicy: Qt.NoFocus
                             onClicked: backend.cycleItemKenBurnsDirection(index)
                         }
+                        // A drawn slide shows its own colors in the list, so
+                        // a playlist's identity reads before it renders.
+                        Rectangle {
+                            visible: modelData.kind === "text" || modelData.kind === "clock"
+                            Layout.preferredWidth: 26
+                            Layout.preferredHeight: 26
+                            radius: Math.min(4, theme.radius)
+                            color: modelData.slideBackground
+                            border.color: theme.colors.selection
+                            Label {
+                                anchors.centerIn: parent
+                                text: "A"
+                                color: modelData.slideTextColor
+                                font.pixelSize: 13
+                                font.bold: true
+                            }
+                        }
+                        Button {
+                            objectName: "editItemButton"
+                            visible: modelData.kind === "text" || modelData.kind === "clock"
+                            text: qsTr("Edit")
+                            Material.roundedScale: theme.radius
+                            focusPolicy: Qt.NoFocus
+                            onClicked: {
+                                if (modelData.kind === "clock") {
+                                    clockDialog.editingIndex = index;
+                                    clockDialog.open();
+                                } else {
+                                    slideDialog.editingIndex = index;
+                                    slideDialog.open();
+                                }
+                            }
+                        }
                         Button {
                             text: qsTr("Up")
                             Material.roundedScale: theme.radius
@@ -490,14 +548,20 @@ ApplicationWindow {
                     text: qsTr("Add text slide")
                     Material.roundedScale: theme.radius
                     focusPolicy: Qt.NoFocus
-                    onClicked: slideDialog.open()
+                    onClicked: {
+                        slideDialog.editingIndex = -1;
+                        slideDialog.open();
+                    }
                 }
                 Button {
                     objectName: "addClockButton"
                     text: qsTr("Add clock slide")
                     Material.roundedScale: theme.radius
                     focusPolicy: Qt.NoFocus
-                    onClicked: clockDialog.open()
+                    onClicked: {
+                        clockDialog.editingIndex = -1;
+                        clockDialog.open();
+                    }
                 }
                 Button {
                     objectName: "renderButton"
@@ -755,6 +819,8 @@ ApplicationWindow {
     Dialog {
         id: slideDialog
         objectName: "slideDialog"
+        // -1 adds a slide, an item index edits that slide in place.
+        property int editingIndex: -1
         anchors.centerIn: Overlay.overlay
         modal: true
         focus: true
@@ -767,12 +833,31 @@ ApplicationWindow {
         }
         standardButtons: Dialog.Ok | Dialog.Cancel
         onOpened: {
-            slideTitleField.text = "";
-            slideBodyField.text = "";
-            slideDurationSpin.value = 8;
+            const editing = editingIndex >= 0 && editingIndex < backend.items.length ? backend.items[editingIndex] : null;
+            slideTitleField.text = editing ? editing.rawTitle : "";
+            slideBodyField.text = editing ? editing.rawText : "";
+            slideDurationSpin.value = editing ? editing.duration : 8;
+            // A new slide starts from the last style used in this profile.
+            slideBackgroundField.text = editing ? editing.slideBackground : backend.lastSlideBackground;
+            slideTextColorField.text = editing ? editing.slideTextColor : backend.lastSlideTextColor;
+            slideScaleSpin.value = editing ? editing.slideScale : backend.lastSlideScale;
+            slideLayoutCombo.currentIndex = win.slideLayoutIndex(editing ? editing.slideLayout : backend.lastSlideLayout);
             slideTitleField.forceActiveFocus();
         }
-        onAccepted: backend.addTextSlide(slideTitleField.text, slideBodyField.text, slideDurationSpin.value)
+        onAccepted: {
+            const background = slideBackgroundField.text;
+            const textColor = slideTextColorField.text;
+            const scale = slideScaleSpin.value;
+            const layout = win.slideLayoutAt(slideLayoutCombo.currentIndex);
+            if (editingIndex >= 0) {
+                backend.setTextSlide(editingIndex, slideTitleField.text, slideBodyField.text,
+                                      slideDurationSpin.value, background, textColor, scale, layout);
+            } else {
+                backend.addTextSlide(slideTitleField.text, slideBodyField.text, slideDurationSpin.value,
+                                      background, textColor, scale, layout);
+            }
+            editingIndex = -1;
+        }
 
         ColumnLayout {
             implicitWidth: 420
@@ -811,12 +896,91 @@ ApplicationWindow {
                 Label { text: qsTr("seconds") }
                 Item { Layout.fillWidth: true }
             }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 12
+
+                Label { text: qsTr("Background") }
+                TextField {
+                    id: slideBackgroundField
+                    objectName: "slideBackgroundField"
+                    Layout.fillWidth: true
+                    Material.roundedScale: theme.radius
+                }
+                Rectangle {
+                    Layout.preferredWidth: 28
+                    Layout.preferredHeight: 28
+                    radius: Math.min(4, theme.radius)
+                    color: win.hexColorOrTransparent(slideBackgroundField.text)
+                    border.color: theme.colors.selection
+                    Label {
+                        anchors.centerIn: parent
+                        text: "A"
+                        color: win.hexColorOrTransparent(slideTextColorField.text) === "transparent" ? "white" : slideTextColorField.text
+                        font.bold: true
+                    }
+                }
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 12
+
+                Label { text: qsTr("Text color") }
+                TextField {
+                    id: slideTextColorField
+                    objectName: "slideTextColorField"
+                    Layout.fillWidth: true
+                    Material.roundedScale: theme.radius
+                }
+                Rectangle {
+                    Layout.preferredWidth: 28
+                    Layout.preferredHeight: 28
+                    radius: Math.min(4, theme.radius)
+                    color: win.hexColorOrTransparent(slideTextColorField.text)
+                    border.color: theme.colors.selection
+                }
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 12
+
+                Label { text: qsTr("Text size") }
+                SpinBox {
+                    id: slideScaleSpin
+                    objectName: "slideScaleSpin"
+                    from: 50
+                    to: 200
+                    stepSize: 5
+                    value: 100
+                    Material.roundedScale: theme.radius
+                }
+                Label { text: "%" }
+                Item { Layout.fillWidth: true }
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 12
+
+                Label { text: qsTr("Layout") }
+                ComboBox {
+                    id: slideLayoutCombo
+                    objectName: "slideLayoutCombo"
+                    Layout.preferredWidth: 190
+                    model: [qsTr("Centered"), qsTr("Lower third")]
+                    currentIndex: 0
+                    Material.roundedScale: theme.radius
+                    focusPolicy: Qt.NoFocus
+                }
+                Item { Layout.fillWidth: true }
+            }
         }
     }
 
     Dialog {
         id: clockDialog
         objectName: "clockDialog"
+        // -1 adds a slide, an item index edits that slide in place.
+        property int editingIndex: -1
         anchors.centerIn: Overlay.overlay
         modal: true
         focus: true
@@ -829,13 +993,33 @@ ApplicationWindow {
         }
         standardButtons: Dialog.Ok | Dialog.Cancel
         onOpened: {
-            clockTimeField.text = "HH:mm";
-            clockDateField.text = "dddd, d MMMM yyyy";
-            clockDurationSpin.value = 8;
-            clockRefreshSpin.value = 0;
+            const editing = editingIndex >= 0 && editingIndex < backend.items.length ? backend.items[editingIndex] : null;
+            clockTimeField.text = editing ? editing.timeFormat : "HH:mm";
+            clockDateField.text = editing ? editing.dateFormat : "dddd, d MMMM yyyy";
+            clockDurationSpin.value = editing ? editing.duration : 8;
+            clockRefreshSpin.value = editing ? editing.refresh : 0;
+            // A new slide starts from the last style used in this profile.
+            clockBackgroundField.text = editing ? editing.slideBackground : backend.lastSlideBackground;
+            clockTextColorField.text = editing ? editing.slideTextColor : backend.lastSlideTextColor;
+            clockScaleSpin.value = editing ? editing.slideScale : backend.lastSlideScale;
+            clockLayoutCombo.currentIndex = win.slideLayoutIndex(editing ? editing.slideLayout : backend.lastSlideLayout);
             clockTimeField.forceActiveFocus();
         }
-        onAccepted: backend.addClockSlide(clockTimeField.text, clockDateField.text, clockDurationSpin.value, clockRefreshSpin.value)
+        onAccepted: {
+            const background = clockBackgroundField.text;
+            const textColor = clockTextColorField.text;
+            const scale = clockScaleSpin.value;
+            const layout = win.slideLayoutAt(clockLayoutCombo.currentIndex);
+            if (editingIndex >= 0) {
+                backend.setClockSlide(editingIndex, clockTimeField.text, clockDateField.text,
+                                       clockDurationSpin.value, clockRefreshSpin.value,
+                                       background, textColor, scale, layout);
+            } else {
+                backend.addClockSlide(clockTimeField.text, clockDateField.text, clockDurationSpin.value,
+                                       clockRefreshSpin.value, background, textColor, scale, layout);
+            }
+            editingIndex = -1;
+        }
 
         ColumnLayout {
             implicitWidth: 420
@@ -887,6 +1071,83 @@ ApplicationWindow {
                     Material.roundedScale: theme.radius
                 }
                 Label { text: qsTr("seconds (0 = auto)") }
+                Item { Layout.fillWidth: true }
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 12
+
+                Label { text: qsTr("Background") }
+                TextField {
+                    id: clockBackgroundField
+                    objectName: "clockBackgroundField"
+                    Layout.fillWidth: true
+                    Material.roundedScale: theme.radius
+                }
+                Rectangle {
+                    Layout.preferredWidth: 28
+                    Layout.preferredHeight: 28
+                    radius: Math.min(4, theme.radius)
+                    color: win.hexColorOrTransparent(clockBackgroundField.text)
+                    border.color: theme.colors.selection
+                    Label {
+                        anchors.centerIn: parent
+                        text: "A"
+                        color: win.hexColorOrTransparent(clockTextColorField.text) === "transparent" ? "white" : clockTextColorField.text
+                        font.bold: true
+                    }
+                }
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 12
+
+                Label { text: qsTr("Text color") }
+                TextField {
+                    id: clockTextColorField
+                    objectName: "clockTextColorField"
+                    Layout.fillWidth: true
+                    Material.roundedScale: theme.radius
+                }
+                Rectangle {
+                    Layout.preferredWidth: 28
+                    Layout.preferredHeight: 28
+                    radius: Math.min(4, theme.radius)
+                    color: win.hexColorOrTransparent(clockTextColorField.text)
+                    border.color: theme.colors.selection
+                }
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 12
+
+                Label { text: qsTr("Text size") }
+                SpinBox {
+                    id: clockScaleSpin
+                    objectName: "clockScaleSpin"
+                    from: 50
+                    to: 200
+                    stepSize: 5
+                    value: 100
+                    Material.roundedScale: theme.radius
+                }
+                Label { text: "%" }
+                Item { Layout.fillWidth: true }
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 12
+
+                Label { text: qsTr("Layout") }
+                ComboBox {
+                    id: clockLayoutCombo
+                    objectName: "clockLayoutCombo"
+                    Layout.preferredWidth: 190
+                    model: [qsTr("Centered"), qsTr("Lower third")]
+                    currentIndex: 0
+                    Material.roundedScale: theme.radius
+                    focusPolicy: Qt.NoFocus
+                }
                 Item { Layout.fillWidth: true }
             }
             Label {

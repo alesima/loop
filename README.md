@@ -22,7 +22,13 @@ stream; Loop renders a playlist into a stream worth leaving on all day.
    file and all. Add images and videos (multi-select file picker), text
    slides (title, message, seconds per slide), and clock slides (Qt time and
    date formats, seconds per slide) to the profile in view. Text slides may
-   also use the `{time}`, `{date}`, and `{weekday}` placeholders. Reorder
+   also use the `{time}`, `{date}`, and `{weekday}` placeholders. Each text
+   and clock slide carries its own look — background color, text color,
+   relative text size, and layout (centered, or a lower-third band) —
+   picked in its dialog and edited in place with **Edit**; the defaults
+   are the dark ground, white words, usual size, and centered layout every
+   slide had, and a new slide starts from the last style used in its
+   profile. Reorder
    with Up/Down, remove with the button or `Delete`. The playlist is saved
    as you edit it.
 2. **Render.** Press **Render loop** and ffmpeg turns every item of the

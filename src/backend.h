@@ -60,6 +60,12 @@ class Backend : public QObject {
     Q_PROPERTY(QString currentProfileId READ currentProfileId NOTIFY profilesChanged)
     Q_PROPERTY(QString currentProfileName READ currentProfileName NOTIFY profilesChanged)
     Q_PROPERTY(int currentProfileIndex READ currentProfileIndex NOTIFY profilesChanged)
+    // The style the next text or clock slide starts from: the last one used
+    // in the profile in view, or the defaults before any slide was styled.
+    Q_PROPERTY(QString lastSlideBackground READ lastSlideBackground NOTIFY slideStyleChanged)
+    Q_PROPERTY(QString lastSlideTextColor READ lastSlideTextColor NOTIFY slideStyleChanged)
+    Q_PROPERTY(int lastSlideScale READ lastSlideScale NOTIFY slideStyleChanged)
+    Q_PROPERTY(QString lastSlideLayout READ lastSlideLayout NOTIFY slideStyleChanged)
 
 public:
     explicit Backend(FilePicker *picker = nullptr, const QString &appDataDir = {}, QObject *parent = nullptr);
@@ -116,6 +122,10 @@ public:
     QString currentProfileId() const { return m_currentProfileId; }
     QString currentProfileName() const;
     int currentProfileIndex() const;
+    QString lastSlideBackground() const;
+    QString lastSlideTextColor() const;
+    int lastSlideScale() const;
+    QString lastSlideLayout() const;
     Q_INVOKABLE QString addProfile(const QString &name);
     Q_INVOKABLE void renameProfile(const QString &profileId, const QString &name);
     Q_INVOKABLE void removeProfile(const QString &profileId);
@@ -149,11 +159,37 @@ public:
         const std::function<void(bool, const QString &, const QString &, const QString &, const QString &)> &done);
 
     Q_INVOKABLE void addMedia();
+    // A slide added without a style inherits the last style used in this
+    // profile (the defaults before the first styled slide); the styled
+    // overloads are what the dialogs call, so what the user picked there
+    // becomes the style the next slide starts from. Colors are "#rrggbb"
+    // (a named color is accepted too), scale is a percentage of the usual
+    // font sizes, and layout is "center" or "lower-third".
     Q_INVOKABLE void addTextSlide(const QString &title, const QString &text, int duration);
+    Q_INVOKABLE void addTextSlide(const QString &title, const QString &text, int duration,
+                                  const QString &slideBackground, const QString &slideTextColor,
+                                  int slideScale, const QString &slideLayout);
     // refreshSec 0 means "whenever the formatted lines change" (see
     // secondsUntilClockChange); a positive value is a minimum spacing.
     Q_INVOKABLE void addClockSlide(const QString &timeFormat, const QString &dateFormat, int duration,
                                    int refreshSec);
+    Q_INVOKABLE void addClockSlide(const QString &timeFormat, const QString &dateFormat, int duration,
+                                   int refreshSec, const QString &slideBackground,
+                                   const QString &slideTextColor, int slideScale,
+                                   const QString &slideLayout);
+    // Editing an existing slide in place (the dialogs' Edit), and restyling
+    // one without touching its words. Style setters ignore items that are
+    // not drawn as text.
+    Q_INVOKABLE void setTextSlide(int index, const QString &title, const QString &text, int duration,
+                                  const QString &slideBackground, const QString &slideTextColor,
+                                  int slideScale, const QString &slideLayout);
+    Q_INVOKABLE void setClockSlide(int index, const QString &timeFormat, const QString &dateFormat,
+                                   int duration, int refreshSec, const QString &slideBackground,
+                                   const QString &slideTextColor, int slideScale,
+                                   const QString &slideLayout);
+    Q_INVOKABLE void setItemSlideStyle(int index, const QString &slideBackground,
+                                       const QString &slideTextColor, int slideScale,
+                                       const QString &slideLayout);
     Q_INVOKABLE void removeItem(int index);
     Q_INVOKABLE void moveItem(int index, int delta);
     Q_INVOKABLE void setItemDuration(int index, int seconds);
@@ -247,6 +283,16 @@ public:
     static QStringList textSegmentArgs(const QString &out, const QString &titleFile, const QString &bodyFile,
                                        const QString &boldFont, const QString &regularFont, int duration, int w,
                                        int h);
+    static QStringList textSegmentArgs(const QString &out, const QString &titleFile, const QString &bodyFile,
+                                       const QString &boldFont, const QString &regularFont, int duration, int w,
+                                       int h, const QString &slideBackground, const QString &slideTextColor,
+                                       int slideScale, const QString &slideLayout, int bodyLines = 1);
+    // The style values a slide carries, normalized the way a saved playlist
+    // is read: an unusable color falls back, an unknown layout is centered,
+    // and the size is clamped to the range the dialogs offer.
+    static QString normalizedSlideColor(const QString &color, const QString &fallback);
+    static QString normalizedSlideLayout(const QString &layout);
+    static int normalizedSlideScale(int scalePercent);
     static QString concatListText(const QStringList &segments);
     static QStringList rotationArgs(const QString &loopPath, const QString &outPath, double offsetSec);
     // Whether a path names a supported background-track audio file. Kept
@@ -319,6 +365,7 @@ signals:
     void watchFolderChanged();
     void scheduleChanged();
     void profilesChanged();
+    void slideStyleChanged();
     void scanFinished();
     void renderFinished(bool ok);
     void signageFinished(bool ok);
@@ -338,6 +385,13 @@ private:
         bool kenBurns = true; // images only: this photo drifts when the playlist allows it
         QString kenBurnsDirection = "in"; // in, out, left, or right
         bool fromWatch = false; // the watch folder owns this item: its removal leaves the playlist
+        // How a text or clock slide is drawn. The defaults are the one look
+        // every slide had before styles existed: dark ground, white words,
+        // usual sizes, centered.
+        QString slideBackground = QStringLiteral("#14171d");
+        QString slideTextColor = QStringLiteral("#ffffff");
+        int slideScale = 100; // percent of the usual font sizes
+        QString slideLayout = QStringLiteral("center"); // center or lower-third
     };
     // One named playlist: its items and its own render settings (transition,
     // photo motion, watch folder), dirtied by any edit to them. The rendered
@@ -353,6 +407,13 @@ private:
         bool watchFolderEnabled = false;
         QString backgroundTrack; // audio file mixed over the loop; empty = none
         bool dirty = true; // a rendered loop.mp4 is not current for these items/settings
+        // The style the next slide added to this profile starts from: the
+        // last one a slide here was given (or edited to), kept with the
+        // profile so a restart starts from the same identity.
+        QString lastSlideBackground = QStringLiteral("#14171d");
+        QString lastSlideTextColor = QStringLiteral("#ffffff");
+        int lastSlideScale = 100;
+        QString lastSlideLayout = QStringLiteral("center");
     };
     struct Tv {
         QString name;
@@ -415,6 +476,8 @@ private:
     QVector<Item> &currentItems();
     void markDirty(const QString &profileId);
     void markCurrentDirty();
+    void rememberSlideStyle(const QString &slideBackground, const QString &slideTextColor, int slideScale,
+                            const QString &slideLayout);
     QString uniqueProfileName(const QString &base, const QString &ignoreProfileId) const;
     QString resolvedProfileId(const Tv &tv) const;
     void applyTvProfileAssignments();

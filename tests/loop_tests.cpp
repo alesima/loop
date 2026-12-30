@@ -2,6 +2,7 @@
 #include <QEventLoop>
 #include <QTimer>
 #include <QFile>
+#include <QImage>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocalServer>
@@ -719,6 +720,246 @@ private slots:
         QVERIFY(rotation.contains("14.500"));
         QVERIFY(rotation.join(' ').contains("concat=n=2:v=1:a=1"));
         QVERIFY(Backend::probeArgs("/x/a.mp4").contains("format=duration"));
+    }
+
+    void slideStyleShapesFfmpegArgs() {
+        // The defaults are the look every slide had: dark ground, white
+        // words at the usual sizes, centered.
+        const QStringList plain = Backend::textSegmentArgs("/c/seg-2.mp4", "/c/t.txt", "/c/b.txt",
+                                                           "/f/Bold.ttf", "/f/Regular.ttf", 6, 1280, 720);
+        const QString plainJoined = plain.join(' ');
+        QVERIFY(plainJoined.contains("color=c=0x14171d:s=1280x720:r=30"));
+        QCOMPARE(plainJoined.count("fontcolor=0xffffff"), 2);
+        QVERIFY(plainJoined.contains(":fontsize=54:"));
+        QVERIFY(plainJoined.contains(":fontsize=34:"));
+        QVERIFY(plainJoined.contains(":y=(h/2)-110:"));
+        QVERIFY(plainJoined.contains(":y=(h/2)+16:"));
+
+        // A styled slide carries its own ground and words into both the
+        // color source and the two drawtext filters, sizes scale from the
+        // usual ones, and the lower third anchors to the bottom edge.
+        const QStringList styled = Backend::textSegmentArgs("/c/seg-2.mp4", "/c/t.txt", "/c/b.txt",
+                                                            "/f/Bold.ttf", "/f/Regular.ttf", 6, 1280, 720,
+                                                            "#204080", "#ffe040", 150, "lower-third");
+        const QString styledJoined = styled.join(' ');
+        QVERIFY(styledJoined.contains("color=c=0x204080:s=1280x720:r=30"));
+        QCOMPARE(styledJoined.count("fontcolor=0xffe040"), 2);
+        QVERIFY(styledJoined.contains(":fontsize=81:"));
+        QVERIFY(styledJoined.contains(":fontsize=51:"));
+        // Bottom-anchored by each line's own height: the body keeps a
+        // scaled margin off the edge, the title stacks above it.
+        QVERIFY(styledJoined.contains(":y=h-text_h-159:"));
+        QVERIFY(styledJoined.contains(":y=h-text_h-72:"));
+        QVERIFY(!styledJoined.contains("(h/2)"));
+        // A two-line body lifts the title by the second line's height, so
+        // neither line is pushed off the bottom or into the other.
+        const QStringList twoLines = Backend::textSegmentArgs("/c/seg-2.mp4", "/c/t.txt", "/c/b.txt",
+                                                              "/f/Bold.ttf", "/f/Regular.ttf", 6, 1280, 720,
+                                                              "#204080", "#ffe040", 125, "lower-third", 2);
+        const QString twoJoined = twoLines.join(' ');
+        QVERIFY(twoJoined.contains(":fontsize=68:"));
+        QVERIFY(twoJoined.contains(":fontsize=43:"));
+        QVERIFY(twoJoined.contains(":y=h-text_h-186:"));
+        QVERIFY(twoJoined.contains(":y=h-text_h-60:"));
+
+        // Centered at half size keeps the centered gaps, halved.
+        const QStringList small = Backend::textSegmentArgs("/c/seg-2.mp4", "/c/t.txt", "/c/b.txt",
+                                                           "/f/Bold.ttf", "/f/Regular.ttf", 6, 1280, 720,
+                                                           "#102040", "#ffffff", 50, "center");
+        const QString smallJoined = small.join(' ');
+        QVERIFY(smallJoined.contains(":fontsize=27:"));
+        QVERIFY(smallJoined.contains(":fontsize=17:"));
+        QVERIFY(smallJoined.contains(":y=(h/2)-55:"));
+        QVERIFY(smallJoined.contains(":y=(h/2)+8:"));
+
+        // Unusable values normalize instead of reaching ffmpeg: colors fall
+        // back, the size clamps, and an unknown layout is centered.
+        QCOMPARE(Backend::normalizedSlideColor("#FFF", "#000000"), QString("#ffffff"));
+        QCOMPARE(Backend::normalizedSlideColor("red", "#000000"), QString("#ff0000"));
+        QCOMPARE(Backend::normalizedSlideColor("0x00ff00", "#000000"), QString("#00ff00"));
+        QCOMPARE(Backend::normalizedSlideColor("bogus", "#123456"), QString("#123456"));
+        QCOMPARE(Backend::normalizedSlideLayout("lower-third"), QString("lower-third"));
+        QCOMPARE(Backend::normalizedSlideLayout("bottom"), QString("lower-third"));
+        QCOMPARE(Backend::normalizedSlideLayout("sideways"), QString("center"));
+        QCOMPARE(Backend::normalizedSlideScale(0), 50);
+        QCOMPARE(Backend::normalizedSlideScale(999), 200);
+        QCOMPARE(Backend::normalizedSlideScale(100), 100);
+        const QStringList rough = Backend::textSegmentArgs("/c/seg-2.mp4", "/c/t.txt", "/c/b.txt",
+                                                           "/f/Bold.ttf", "/f/Regular.ttf", 6, 1280, 720,
+                                                           "bogus", "also-bogus", 999, "sideways");
+        const QString roughJoined = rough.join(' ');
+        QVERIFY(roughJoined.contains("color=c=0x14171d:"));
+        QCOMPARE(roughJoined.count("fontcolor=0xffffff"), 2);
+        QVERIFY(roughJoined.contains(":fontsize=108:"));
+        QVERIFY(roughJoined.contains(":y=(h/2)-220:"));
+    }
+
+    void slideStylePersistsAndNewSlidesInherit() {
+        QTemporaryDir dir;
+        Backend backend(nullptr, dir.path());
+        backend.loadPlaylist();
+        QCOMPARE(backend.lastSlideBackground(), QString("#14171d"));
+        QCOMPARE(backend.lastSlideTextColor(), QString("#ffffff"));
+        QCOMPARE(backend.lastSlideScale(), 100);
+        QCOMPARE(backend.lastSlideLayout(), QString("center"));
+
+        // A slide added with no style keeps the defaults; styling the next
+        // one makes its style the one the following slides start from.
+        backend.addTextSlide("Plain", "Default look", 5);
+        backend.addTextSlide("Promo", "Half price", 5, "#801020", "#FFD9A0", 150, "lower-third");
+        backend.addTextSlide("Next", "Inherits promo", 5);
+        backend.addClockSlide("HH:mm", "", 5, 0);
+        QCOMPARE(backend.items().size(), 4);
+        const QVariantMap plain = backend.items().at(0).toMap();
+        QCOMPARE(plain.value("slideBackground").toString(), QString("#14171d"));
+        QCOMPARE(plain.value("slideTextColor").toString(), QString("#ffffff"));
+        QCOMPARE(plain.value("slideScale").toInt(), 100);
+        QCOMPARE(plain.value("slideLayout").toString(), QString("center"));
+        for (int i = 1; i < 4; ++i) {
+            const QVariantMap styled = backend.items().at(i).toMap();
+            QCOMPARE(styled.value("slideBackground").toString(), QString("#801020"));
+            QCOMPARE(styled.value("slideTextColor").toString(), QString("#ffd9a0"));
+            QCOMPARE(styled.value("slideScale").toInt(), 150);
+            QCOMPARE(styled.value("slideLayout").toString(), QString("lower-third"));
+        }
+        QCOMPARE(backend.lastSlideBackground(), QString("#801020"));
+
+        // Restyling is per item: the styled slides keep theirs, and the
+        // restyle is now the last style used.
+        backend.setItemSlideStyle(0, "#102040", "#ffffff", 75, "center");
+        const QVariantMap restyled = backend.items().first().toMap();
+        QCOMPARE(restyled.value("slideBackground").toString(), QString("#102040"));
+        QCOMPARE(restyled.value("slideScale").toInt(), 75);
+        QCOMPARE(backend.items().at(1).toMap().value("slideBackground").toString(), QString("#801020"));
+        QCOMPARE(backend.lastSlideBackground(), QString("#102040"));
+
+        Backend reloaded(nullptr, dir.path());
+        reloaded.loadPlaylist();
+        QCOMPARE(reloaded.items().size(), 4);
+        QCOMPARE(reloaded.items().at(1).toMap().value("slideScale").toInt(), 150);
+        QCOMPARE(reloaded.items().at(1).toMap().value("slideLayout").toString(), QString("lower-third"));
+        // The last style survives the restart with its profile, so a slide
+        // added now starts from it, not from the defaults.
+        QCOMPARE(reloaded.lastSlideBackground(), QString("#102040"));
+        reloaded.addTextSlide("After restart", "Still that style", 5);
+        QCOMPARE(reloaded.items().last().toMap().value("slideBackground").toString(), QString("#102040"));
+
+        // Editing a slide in place replaces its words and its style, and
+        // only a slide of the right kind.
+        reloaded.setTextSlide(1, "Promo edited", "Edited body", 9, "#204080", "#ffffff", 125, "center");
+        const QVariantMap edited = reloaded.items().at(1).toMap();
+        QCOMPARE(edited.value("rawTitle").toString(), QString("Promo edited"));
+        QCOMPARE(edited.value("rawText").toString(), QString("Edited body"));
+        QCOMPARE(edited.value("duration").toInt(), 9);
+        QCOMPARE(edited.value("slideBackground").toString(), QString("#204080"));
+        QCOMPARE(edited.value("slideScale").toInt(), 125);
+        reloaded.setTextSlide(3, "Nope", "A clock is not text", 5, "#000000", "#ffffff", 100, "center");
+        QCOMPARE(reloaded.items().at(3).toMap().value("kind").toString(), QString("clock"));
+        QCOMPARE(reloaded.items().at(3).toMap().value("slideBackground").toString(), QString("#801020"));
+        reloaded.setClockSlide(1, "HH:mm", "", 5, 0, "#000000", "#ffffff", 100, "center");
+        QCOMPARE(reloaded.items().at(1).toMap().value("slideBackground").toString(), QString("#204080"));
+        reloaded.setClockSlide(3, "HH:mm:ss", "dddd", 7, 30, "#083020", "#ffffff", 100, "lower-third");
+        const QVariantMap clock = reloaded.items().at(3).toMap();
+        QCOMPARE(clock.value("timeFormat").toString(), QString("HH:mm:ss"));
+        QCOMPARE(clock.value("refresh").toInt(), 30);
+        QCOMPARE(clock.value("slideBackground").toString(), QString("#083020"));
+        QCOMPARE(clock.value("slideLayout").toString(), QString("lower-third"));
+
+        Backend again(nullptr, dir.path());
+        again.loadPlaylist();
+        QCOMPARE(again.items().at(1).toMap().value("slideBackground").toString(), QString("#204080"));
+        QCOMPARE(again.items().at(3).toMap().value("slideBackground").toString(), QString("#083020"));
+        QCOMPARE(again.lastSlideBackground(), QString("#083020"));
+
+        // Bogus values normalize on the way in, to the defaults.
+        again.setItemSlideStyle(1, "bogus", "also-bogus", 10, "sideways");
+        const QVariantMap bogus = again.items().at(1).toMap();
+        QCOMPARE(bogus.value("slideBackground").toString(), QString("#14171d"));
+        QCOMPARE(bogus.value("slideTextColor").toString(), QString("#ffffff"));
+        QCOMPARE(bogus.value("slideScale").toInt(), 50);
+        QCOMPARE(bogus.value("slideLayout").toString(), QString("center"));
+
+        // A playlist with no styles at all loads with the defaults, and a
+        // hand-written one with styled slides but no saved last style
+        // inherits from its last slide.
+        QTemporaryDir oldDir;
+        QVERIFY(write(oldDir.filePath("playlist.json"),
+                      R"({"items":[{"kind":"text","title":"Old","text":"Body","duration":5}]})"));
+        Backend old(nullptr, oldDir.path());
+        old.loadPlaylist();
+        QCOMPARE(old.items().first().toMap().value("slideBackground").toString(), QString("#14171d"));
+        QCOMPARE(old.lastSlideLayout(), QString("center"));
+
+        QTemporaryDir styledDir;
+        QVERIFY(write(styledDir.filePath("playlist.json"),
+                      R"({"items":[{"kind":"text","title":"A","text":"One","duration":5,"slideBackground":"#111111","slideTextColor":"#eeeeee","slideScale":80,"slideLayout":"center"},{"kind":"text","title":"B","text":"Two","duration":5,"slideBackground":"#222222","slideTextColor":"#dddddd","slideScale":120,"slideLayout":"lower-third"}]})"));
+        Backend styled(nullptr, styledDir.path());
+        styled.loadPlaylist();
+        QCOMPARE(styled.lastSlideBackground(), QString("#222222"));
+        QCOMPARE(styled.lastSlideScale(), 120);
+        QCOMPARE(styled.lastSlideLayout(), QString("lower-third"));
+    }
+
+    void styledSlideRendersItsColorsInALowerThird() {
+        QTemporaryDir dir;
+        Backend backend(nullptr, dir.path());
+        backend.loadPlaylist();
+        backend.addTextSlide("Sale", "Half price\ntoday only", 2, "#204080", "#ffffff", 100, "lower-third");
+        backend.render();
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.rendering() && QFileInfo::exists(dir.filePath("loop.mp4")), 60000);
+
+        // The frame a TV would show: pull it out of the rendered loop the
+        // way a manual check would, and read its pixels.
+        const QString ffmpeg = QStandardPaths::findExecutable("ffmpeg");
+        QVERIFY(!ffmpeg.isEmpty());
+        const QString frame = dir.filePath("frame.png");
+        QProcess extract;
+        extract.setProgram(ffmpeg);
+        extract.setArguments({"-y", "-i", dir.filePath("loop.mp4"), "-frames:v", "1", frame});
+        extract.start();
+        QVERIFY(extract.waitForFinished(30000));
+        QCOMPARE(extract.exitCode(), 0);
+        const QImage image(frame);
+        QVERIFY(!image.isNull());
+        QVERIFY(image.width() > 100 && image.height() > 100);
+        const auto near = [](const QColor &pixel, const QColor &want) {
+            return qAbs(pixel.red() - want.red()) <= 24 && qAbs(pixel.green() - want.green()) <= 24
+                   && qAbs(pixel.blue() - want.blue()) <= 24;
+        };
+        const QColor ground("#204080");
+        const QColor words("#ffffff");
+        // The ground is the slide's own, at a corner and in the middle —
+        // the middle is ground here, which a centered slide would cover
+        // with words.
+        QVERIFY(near(image.pixelColor(8, 8), ground));
+        QVERIFY(near(image.pixelColor(image.width() / 2, image.height() / 2), ground));
+        // The words sit in the lower band, centered: some near-white pixel
+        // in the bottom stretch, and none in the top half. Both body lines
+        // are in that stretch, and the band's bottom margin keeps every
+        // glyph off the frame's last rows (a top-anchored band would run
+        // the second line off the edge).
+        bool wordsLow = false;
+        bool wordsHigh = false;
+        bool wordsNearBottom = false;
+        bool wordsAtEdge = false;
+        for (int y = 0; y < image.height(); ++y) {
+            for (int x = image.width() / 4; x < image.width() * 3 / 4; ++x) {
+                if (!near(image.pixelColor(x, y), words))
+                    continue;
+                if (y > image.height() * 2 / 3)
+                    wordsLow = true;
+                else if (y < image.height() / 2)
+                    wordsHigh = true;
+                if (y > image.height() - 100 && y < image.height() - 40)
+                    wordsNearBottom = true;
+                if (y > image.height() - 24)
+                    wordsAtEdge = true;
+            }
+        }
+        QVERIFY(wordsLow);
+        QVERIFY(!wordsHigh);
+        QVERIFY(wordsNearBottom);
+        QVERIFY(!wordsAtEdge);
     }
 
     void kenBurnsAndFadeShapeFfmpegArgs() {
@@ -2052,6 +2293,59 @@ private slots:
         QTRY_COMPARE(backend.items().size(), 3);
         QCOMPARE(backend.items().last().toMap().value("kind").toString(), QString("clock"));
         QCOMPARE(backend.items().last().toMap().value("timeFormat").toString(), QString("HH:mm:ss"));
+
+        // Slide style: the dialog offers the last style used for the next
+        // slide, and accepting it carries the picked style onto the slide.
+        backend.addTextSlide("Styled", "Promo", 5, "#204080", "#ffe040", 125, "lower-third");
+        QCOMPARE(backend.items().size(), 4);
+        for (QObject *candidate : window->findChildren<QObject *>()) {
+            if (qstrcmp(candidate->metaObject()->className(), "QQuickShortcut") == 0
+                && candidate->property("sequence").toString() == "Ctrl+T")
+                QMetaObject::invokeMethod(candidate, "activated");
+        }
+        auto *styleDialog = window->findChild<QObject *>("slideDialog");
+        QVERIFY(styleDialog);
+        QTRY_VERIFY(styleDialog->property("opened").toBool());
+        auto *styleBackground =
+            qobject_cast<QQuickItem *>(window->findChild<QObject *>("slideBackgroundField"));
+        auto *styleTextColor =
+            qobject_cast<QQuickItem *>(window->findChild<QObject *>("slideTextColorField"));
+        auto *styleScale = window->findChild<QObject *>("slideScaleSpin");
+        auto *styleLayout = window->findChild<QObject *>("slideLayoutCombo");
+        QVERIFY(styleBackground && styleTextColor && styleScale && styleLayout);
+        QTRY_COMPARE(styleBackground->property("text").toString(), QString("#204080"));
+        QCOMPARE(styleTextColor->property("text").toString(), QString("#ffe040"));
+        QCOMPARE(styleScale->property("value").toInt(), 125);
+        QCOMPARE(styleLayout->property("currentIndex").toInt(), 1);
+        styleBackground->setProperty("text", "#123456");
+        styleScale->setProperty("value", 75);
+        styleLayout->setProperty("currentIndex", 0);
+        titleField->setProperty("text", "Dialog styled");
+        bodyField->setProperty("text", "From the dialog");
+        QMetaObject::invokeMethod(styleDialog, "accept");
+        QTRY_COMPARE(backend.items().size(), 5);
+        const QVariantMap styledNew = backend.items().last().toMap();
+        QCOMPARE(styledNew.value("slideBackground").toString(), QString("#123456"));
+        QCOMPARE(styledNew.value("slideTextColor").toString(), QString("#ffe040"));
+        QCOMPARE(styledNew.value("slideScale").toInt(), 75);
+        QCOMPARE(styledNew.value("slideLayout").toString(), QString("center"));
+
+        // Edit opens the same dialog on the slide as stored (its title
+        // field shows the stored title, not the list's first line), and
+        // accepting restyles it in place.
+        styleDialog->setProperty("editingIndex", 0);
+        QMetaObject::invokeMethod(styleDialog, "open");
+        QTRY_VERIFY(styleDialog->property("opened").toBool());
+        QTRY_COMPARE(styleBackground->property("text").toString(), QString("#14171d"));
+        QCOMPARE(titleField->property("text").toString(), QString("Sale"));
+        QCOMPARE(bodyField->property("text").toString(), QString("Half price today"));
+        styleBackground->setProperty("text", "#654321");
+        styleLayout->setProperty("currentIndex", 1);
+        QMetaObject::invokeMethod(styleDialog, "accept");
+        QTRY_COMPARE(backend.items().first().toMap().value("slideBackground").toString(), QString("#654321"));
+        QCOMPARE(backend.items().first().toMap().value("slideLayout").toString(), QString("lower-third"));
+        QCOMPARE(backend.items().first().toMap().value("rawTitle").toString(), QString("Sale"));
+        QCOMPARE(backend.items().first().toMap().value("rawText").toString(), QString("Half price today"));
 
         auto *help = window->findChild<QObject *>("help");
         // The '?' key event is swallowed by a focus item in this window, so

@@ -22,7 +22,13 @@ stream; Loop renders a playlist into a stream worth leaving on all day.
    file and all. Add images and videos (multi-select file picker), text
    slides (title, message, seconds per slide), and clock slides (Qt time and
    date formats, seconds per slide) to the profile in view. Text slides may
-   also use the `{time}`, `{date}`, and `{weekday}` placeholders. Reorder
+   also use the `{time}`, `{date}`, and `{weekday}` placeholders. Each text
+   and clock slide carries its own look — background color, text color,
+   relative text size, and layout (centered, or a lower-third band) —
+   picked in its dialog and edited in place with **Edit**; the defaults
+   are the dark ground, white words, usual size, and centered layout every
+   slide had, and a new slide starts from the last style used in its
+   profile. Reorder
    with Up/Down, remove with the button or `Delete`. The playlist is saved
    as you edit it.
 2. **Render.** Press **Render loop** and ffmpeg turns every item of the
@@ -93,9 +99,33 @@ stream; Loop renders a playlist into a stream worth leaving on all day.
    and an empty or unreadable folder is reported on its own line without
    disturbing what is on the TVs. To take a watched file off the screens,
    delete it from the folder.
+5. **Schedule (optional).** Turn **Schedule** on, pick the days and the
+   **From**/**to** window, and the signs only show inside it: outside,
+   the TVs stay stopped and the status reads "Waiting for the scheduled
+   time."; when the window opens, playback starts by itself. A window
+   that ends after midnight (From later than to, e.g. 22:00 to 02:00)
+   runs overnight into the next day, and equal From/to means the whole
+   of each picked day. **Start signage** records the intent to show in
+   `settings.json` beside the playlist, and that intent survives the
+   host rebooting; only a deliberate **Stop signage** (the window, Space,
+   `loop stop`, or Ctrl+C in `loop play`) withdraws it, until the next
+   Start — and, as before, a deliberate stop also forgets the position.
+
+To leave the host unattended entirely, install it as a user service:
+
+```bash
+loop service install   # ~/.config/systemd/user/loop.service, enabled at login
+loop service status    # installed / enabled / active
+loop service uninstall
+```
+
+The service runs this `loop play` at login with `Restart=on-failure`:
+after a crash (a `kill -9` included) systemd brings it back and
+playback resumes from the saved position. The same unit ships in
+`share/loop.service` for packaged installs.
 
 The machine running Loop is the signage host: keep it awake and Loop open
-(or `loop play` running) while the signs are up.
+(or `loop play`, or the installed service, running) while the signs are up.
 
 Developed and tested against a Samsung UN43NU7100 (2018, Tizen). Any DLNA
 MediaRenderer should work; containers and codecs the TV cannot decode are
@@ -137,9 +167,10 @@ For scripts and agents; every command takes `--json` and exits 0 or 1.
 | --- | --- |
 | `loop check` | Scan for DLNA TVs (with each TV's assigned profile); exit 1 when none answers |
 | `loop render` | Render every saved profile to its own looping MP4 |
-| `loop play [--profile <name-or-id>] [--watch-folder <path>]` | Start signage and stay running (Ctrl+C stops); each TV shows its assigned profile, or only the `--profile` TVs with that flag; with a watch folder, dropped files re-render and replay by themselves |
-| `loop stop` | Stop signage on one TV (`--tv`) or every found TV |
+| `loop play [--profile <name-or-id>] [--watch-folder <path>]` | Start signage and stay running (Ctrl+C stops and withdraws that intent); each TV shows its assigned profile, or only the `--profile` TVs with that flag; with a watch folder, dropped files re-render and replay by themselves. Outside the scheduled window it waits and starts by itself when the window opens |
+| `loop stop` | Stop signage on one TV (`--tv`) or every found TV, and withdraw the intent, so a running service stays stopped too |
 | `loop status` | Report playback state per TV, with its assigned profile |
+| `loop service install\|uninstall\|status` | Install, remove, or report the user systemd service running `loop play` at login |
 
 `--tv <description-url>` targets one TV without scanning, e.g.
 `loop status --tv http://192.168.1.11:9197/dmr`. With `play`, `--profile`
@@ -191,6 +222,14 @@ assigns that one TV to the named profile.
 - **The TV stops when the loop ends.** The watchdog lives in Loop: if Loop
   (or `loop play`) is not running, nothing replays the loop. Keep the host
   awake for the whole showing.
+- **Nothing shows, and the status says "Waiting for the scheduled time."**
+  That is outside the Schedule window (or no day is picked). Outside the
+  window the TVs deliberately stay stopped until it opens.
+- **The service does not start at login.** `loop service status` says
+  whether it is installed, enabled, and active; `journalctl --user -u loop`
+  shows what `loop play` said. A deliberate stop (window, `loop stop`,
+  Ctrl+C) does not disable the service, but withdraws the intent — the
+  next login's `loop play` is a new Start.
 
 ## Development
 
@@ -204,7 +243,8 @@ cmake --install build --prefix ~/.local # install for this user (launcher)
 ```
 
 The logic lives in `src/backend.{h,cpp}` (playlist profiles, ffmpeg render
-pipeline, TV discovery, DLNA playback, and the replay watchdog),
+pipeline, TV discovery, DLNA playback, the replay watchdog, the weekly
+schedule and its persisted intent, and the systemd service unit),
 `src/loopserver.*` (the range-serving HTTP server, one route per profile),
 and `src/portalfilepicker.*` (the portal file chooser, adapted from
 Omacut); `src/Main.qml` and `src/Preview.qml`

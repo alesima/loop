@@ -348,6 +348,69 @@ private slots:
         QCOMPARE(reloaded.items().size(), 1);
     }
 
+    void playlistPackageRoundTripsAndListsMissing() {
+        QTemporaryDir app, media, otherApp, dest;
+        const QString photo = media.filePath("photo.jpg");
+        const QString clip = media.filePath("clip.mp4");
+        const QString track = media.filePath("track.mp3");
+        QVERIFY(write(photo, "photo-bytes"));
+        QVERIFY(write(clip, "clip-bytes"));
+        QVERIFY(write(track, "track-bytes"));
+
+        FakePicker picker;
+        Backend backend(&picker, app.path());
+        backend.loadPlaylist();
+        backend.addMedia();
+        picker.select({QUrl::fromLocalFile(photo), QUrl::fromLocalFile(clip)});
+        backend.addTextSlide("Sale", "Half price", 6);
+        backend.setBackgroundTrack(track);
+        QCOMPARE(backend.items().size(), 3);
+
+        const QString zip = app.filePath("playlist-package.zip");
+        QVERIFY(backend.exportPackage(zip));
+        QVERIFY(backend.packageMissing().isEmpty());
+        // Another folder (another machine): append first, then replace.
+        Backend other(nullptr, otherApp.path());
+        other.loadPlaylist();
+        other.addTextSlide("Keep", "me", 5);
+        QVERIFY(other.importPackage(zip, dest.path(), false));
+        QVERIFY(other.packageMissing().isEmpty());
+        QCOMPARE(other.items().size(), 4);
+        QCOMPARE(other.items().at(0).toMap().value("title").toString(), QString("Keep"));
+        const QString importedPhoto = other.items().at(1).toMap().value("path").toString();
+        QCOMPARE(importedPhoto, QDir(dest.path()).filePath("media/0001-photo.jpg"));
+        QFile photoCopy(importedPhoto);
+        QVERIFY(photoCopy.open(QIODevice::ReadOnly));
+        QCOMPARE(QString::fromUtf8(photoCopy.readAll()), QString("photo-bytes"));
+        QCOMPARE(other.items().at(3).toMap().value("title").toString(), QString("Sale"));
+        QVERIFY(other.backgroundTrack().startsWith(dest.path()));
+        QVERIFY(!other.items().at(1).toMap().value("missing").toBool());
+
+        // A file gone at export is listed, and at import it lands in the
+        // playlist as a named missing item instead of vanishing.
+        QVERIFY(QFile::remove(clip));
+        const QString incomplete = app.filePath("incomplete.zip");
+        QVERIFY(backend.exportPackage(incomplete));
+        QCOMPARE(backend.packageMissing(), QStringList{QDir::cleanPath(clip)});
+
+        QTemporaryDir replacedApp, replacedDest;
+        Backend replaced(nullptr, replacedApp.path());
+        replaced.loadPlaylist();
+        replaced.addTextSlide("Old", "gone soon", 5);
+        QVERIFY(replaced.importPackage(incomplete, replacedDest.path(), true));
+        QCOMPARE(replaced.items().size(), 3);
+        QVERIFY(replaced.items().first().toMap().value("title").toString().contains("photo.jpg"));
+        QCOMPARE(replaced.packageMissing().size(), 1);
+        QVERIFY(replaced.packageMissing().first().contains("clip.mp4"));
+        bool clipListedMissing = false;
+        for (const QVariant &value : replaced.items()) {
+            const QVariantMap item = value.toMap();
+            clipListedMissing |= item.value("path").toString().contains("clip.mp4")
+                                 && item.value("missing").toBool();
+        }
+        QVERIFY(clipListedMissing);
+    }
+
     void pickerAddsSupportedMediaOnly() {
         QTemporaryDir dir;
         FakePicker picker;

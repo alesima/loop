@@ -2,6 +2,7 @@
 
 #include <QByteArray>
 #include <QDateTime>
+#include <QJsonObject>
 #include <QLocale>
 #include <QMap>
 #include <QObject>
@@ -149,6 +150,15 @@ public:
     // whole rendered loop (empty = the videos' own sound, as before).
     Q_INVOKABLE void chooseBackgroundTrack();
     Q_INVOKABLE void setBackgroundTrack(const QString &path);
+    // The current profile as a shareable package (see package.h): export
+    // writes it to zipPath; import unpacks the media into destDir and
+    // either appends the items to the current profile or, with replace,
+    // takes the package's items and settings over. Files the package
+    // names but does not carry stay in the playlist as missing items and
+    // are listed in packageMissing(), never dropped silently.
+    Q_INVOKABLE bool exportPackage(const QString &zipPath);
+    Q_INVOKABLE bool importPackage(const QString &zipPath, const QString &destDir, bool replace);
+    QStringList packageMissing() const { return m_packageMissing; }
     // Per-TV volume and mute (RenderingControl), persisted by description
     // URL and applied again whenever that TV is connected to.
     Q_INVOKABLE void setTvVolume(int index, int volume);
@@ -350,6 +360,8 @@ private:
     void rebuildProfilesCache();
     void rebuildTvsCache();
     void savePlaylist();
+    QJsonObject profileToJson(const Profile &profile) const;
+    Profile profileFromJson(const QJsonObject &object) const;
     QString appDir() const;
     QString outputPath() const;
     QString outputPath(const QString &profileId) const;
@@ -444,6 +456,7 @@ private:
     // it survives rescans and restarts of the app.
     QMap<QString, QString> m_tvProfiles;
     QMap<QString, SavedVolume> m_tvVolumes; // by description URL, like m_tvProfiles
+    QStringList m_packageMissing; // media the last package import/export could not carry
     QVariantList m_itemsCache; // the current profile's items, as QML sees them
     QVector<Tv> m_tvs;
     QVariantList m_tvsCache;

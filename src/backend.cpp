@@ -28,6 +28,7 @@
 
 #include "filepicker.h"
 #include "loopserver.h"
+#include "package.h"
 
 namespace {
 
@@ -656,45 +657,6 @@ void Backend::loadPlaylist() {
     m_pendingClockRefresh = false;
     m_pendingClockProfileId.clear();
     m_clockRefreshFailedProfiles.clear();
-    auto parseItems = [](const QJsonArray &array) {
-        QVector<Item> items;
-        for (const QJsonValue &value : array) {
-            const QJsonObject object = value.toObject();
-            Item item;
-            item.kind = object.value("kind").toString();
-            item.path = object.value("path").toString();
-            item.title = object.value("title").toString();
-            item.text = object.value("text").toString();
-            item.timeFormat = object.value("timeFormat").toString();
-            item.dateFormat = object.value("dateFormat").toString();
-            item.refreshSec = object.value("refresh").toInt(0);
-            item.duration = object.value("duration").toInt(8);
-            item.kenBurns = object.value("kenBurns").toBool(true);
-            item.kenBurnsDirection = normalizedKenBurnsDirection(object.value("kenBurnsDirection").toString());
-            item.fromWatch = object.value("watch").toBool();
-            if (item.kind == "image" || item.kind == "video" || item.kind == "text" || item.kind == "clock")
-                items.append(item);
-        }
-        return items;
-    };
-    auto parseProfile = [&parseItems](const QJsonObject &object) {
-        Profile profile;
-        // Playlists saved before transitions existed have neither key, so
-        // the one-second fade and photo motion simply become the defaults.
-        profile.fadeSeconds = qBound(0.0, object.value("fadeSeconds").toDouble(1.0), 5.0);
-        profile.kenBurns = object.value("kenBurns").toBool(true);
-        profile.items = parseItems(object.value("items").toArray());
-        profile.watchFolder = cleanWatchPath(object.value("watchFolder").toString());
-        profile.watchFolderEnabled = object.value("watchFolderEnabled").toBool();
-        if (profile.watchFolder.isEmpty())
-            profile.watchFolderEnabled = false;
-        // Playlists saved before background tracks existed have no key and
-        // simply keep playing their videos' own sound.
-        const QString track = cleanWatchPath(object.value("backgroundTrack").toString());
-        profile.backgroundTrack = !track.isEmpty() && isAudioPath(track) ? track : QString();
-        return profile;
-    };
-
     QJsonObject root;
     QFile file(appDir() + "/playlist.json");
     if (file.open(QIODevice::ReadOnly))
@@ -705,7 +667,7 @@ void Backend::loadPlaylist() {
     if (!savedProfiles.isEmpty()) {
         for (const QJsonValue &value : savedProfiles) {
             const QJsonObject object = value.toObject();
-            Profile profile = parseProfile(object);
+            Profile profile = profileFromJson(object);
             profile.id = object.value("id").toString().trimmed();
             profile.name = object.value("name").toString().trimmed();
             if (profile.id.isEmpty() || usedIds.contains(profile.id))
@@ -723,7 +685,7 @@ void Backend::loadPlaylist() {
         // its items, transition, photo motion, and watch folder — becomes
         // the Default profile, keeping its loop.mp4 file name, so an
         // upgraded install loses nothing and re-renders nothing.
-        Profile migrated = parseProfile(root);
+        Profile migrated = profileFromJson(root);
         migrated.id = QStringLiteral("default");
         migrated.name = QStringLiteral("Default");
         m_profiles.append(migrated);
@@ -770,34 +732,122 @@ void Backend::loadPlaylist() {
         refreshStatus();
 }
 
+QJsonObject Backend::profileToJson(const Profile &profile) const {
+    QJsonArray array;
+    for (const Item &item : profile.items) {
+        array.append(QJsonObject{{"kind", item.kind},
+                                 {"path", item.path},
+                                 {"title", item.title},
+                                 {"text", item.text},
+                                 {"timeFormat", item.timeFormat},
+                                 {"dateFormat", item.dateFormat},
+                                 {"refresh", item.refreshSec},
+                                 {"duration", item.duration},
+                                 {"kenBurns", item.kenBurns},
+                                 {"kenBurnsDirection", item.kenBurnsDirection},
+                                 {"watch", item.fromWatch}});
+    }
+    return QJsonObject{{"id", profile.id},
+                       {"name", profile.name},
+                       {"items", array},
+                       {"fadeSeconds", profile.fadeSeconds},
+                       {"kenBurns", profile.kenBurns},
+                       {"watchFolder", profile.watchFolder},
+                       {"watchFolderEnabled", profile.watchFolderEnabled},
+                       {"backgroundTrack", profile.backgroundTrack}};
+}
+
+Backend::Profile Backend::profileFromJson(const QJsonObject &object) const {
+    Profile profile;
+    // Playlists saved before transitions existed have neither key, so the
+    // one-second fade and photo motion simply become the defaults.
+    profile.fadeSeconds = qBound(0.0, object.value("fadeSeconds").toDouble(1.0), 5.0);
+    profile.kenBurns = object.value("kenBurns").toBool(true);
+    for (const QJsonValue &value : object.value("items").toArray()) {
+        const QJsonObject itemObject = value.toObject();
+        Item item;
+        item.kind = itemObject.value("kind").toString();
+        item.path = itemObject.value("path").toString();
+        item.title = itemObject.value("title").toString();
+        item.text = itemObject.value("text").toString();
+        item.timeFormat = itemObject.value("timeFormat").toString();
+        item.dateFormat = itemObject.value("dateFormat").toString();
+        item.refreshSec = itemObject.value("refresh").toInt(0);
+        item.duration = itemObject.value("duration").toInt(8);
+        item.kenBurns = itemObject.value("kenBurns").toBool(true);
+        item.kenBurnsDirection = normalizedKenBurnsDirection(itemObject.value("kenBurnsDirection").toString());
+        item.fromWatch = itemObject.value("watch").toBool();
+        if (item.kind == "image" || item.kind == "video" || item.kind == "text" || item.kind == "clock")
+            profile.items.append(item);
+    }
+    profile.watchFolder = cleanWatchPath(object.value("watchFolder").toString());
+    profile.watchFolderEnabled = object.value("watchFolderEnabled").toBool();
+    if (profile.watchFolder.isEmpty())
+        profile.watchFolderEnabled = false;
+    // Playlists saved before background tracks existed have no key and
+    // simply keep playing their videos' own sound.
+    const QString track = cleanWatchPath(object.value("backgroundTrack").toString());
+    profile.backgroundTrack = !track.isEmpty() && isAudioPath(track) ? track : QString();
+    return profile;
+}
+
+bool Backend::exportPackage(const QString &zipPath) {
+    m_packageMissing.clear();
+    const Profile *current = currentProfile();
+    if (!current || zipPath.isEmpty())
+        return false;
+    const QJsonObject root{{"profiles", QJsonArray{profileToJson(*current)}},
+                           {"currentProfile", current->id}};
+    return Package::exportPackage(root, zipPath, &m_packageMissing);
+}
+
+bool Backend::importPackage(const QString &zipPath, const QString &destDir, bool replace) {
+    m_packageMissing.clear();
+    Profile *current = currentProfile();
+    if (!current || zipPath.isEmpty() || destDir.isEmpty() || m_rendering || m_signage)
+        return false;
+    QJsonObject root;
+    if (!Package::importPackage(zipPath, destDir, &root, &m_packageMissing))
+        return false;
+    const QJsonArray profiles = root.value("profiles").toArray();
+    if (profiles.isEmpty())
+        return false;
+    const Profile imported = profileFromJson(profiles.first().toObject());
+    if (replace) {
+        // The package carries no watch folder of this machine's, so the
+        // replaced profile stops watching the old one too.
+        current->watchFolder.clear();
+        current->watchFolderEnabled = false;
+        m_watchSeen.clear();
+        m_watchApplied.clear();
+        current->fadeSeconds = imported.fadeSeconds;
+        current->kenBurns = imported.kenBurns;
+        current->backgroundTrack = imported.backgroundTrack;
+        current->items = imported.items;
+        configureWatchWatcher();
+        refreshWatchStatus();
+    }
+    if (!replace) {
+        current->items += imported.items;
+        if (current->backgroundTrack.isEmpty())
+            current->backgroundTrack = imported.backgroundTrack;
+    }
+    markCurrentDirty();
+    emit settingsChanged();
+    rebuildItemsCache();
+    savePlaylist();
+    if (m_state == State::Error || m_state == State::Idle)
+        setState(State::Idle);
+    return true;
+}
+
 void Backend::savePlaylist() {
     QDir().mkpath(appDir());
     QJsonArray profiles;
     QStringList knownIds;
     for (const Profile &profile : m_profiles) {
         knownIds.append(profile.id);
-        QJsonArray array;
-        for (const Item &item : profile.items) {
-            array.append(QJsonObject{{"kind", item.kind},
-                                     {"path", item.path},
-                                     {"title", item.title},
-                                     {"text", item.text},
-                                     {"timeFormat", item.timeFormat},
-                                     {"dateFormat", item.dateFormat},
-                                     {"refresh", item.refreshSec},
-                                     {"duration", item.duration},
-                                     {"kenBurns", item.kenBurns},
-                                     {"kenBurnsDirection", item.kenBurnsDirection},
-                                     {"watch", item.fromWatch}});
-        }
-        profiles.append(QJsonObject{{"id", profile.id},
-                                    {"name", profile.name},
-                                    {"items", array},
-                                    {"fadeSeconds", profile.fadeSeconds},
-                                    {"kenBurns", profile.kenBurns},
-                                    {"watchFolder", profile.watchFolder},
-                                    {"watchFolderEnabled", profile.watchFolderEnabled},
-                                    {"backgroundTrack", profile.backgroundTrack}});
+        profiles.append(profileToJson(profile));
     }
     // Assignments to profiles that no longer exist are dropped with them.
     QJsonObject assignments;

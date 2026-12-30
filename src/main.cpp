@@ -58,6 +58,18 @@ const char *usageText =
     "                                  on every found TV without)\n"
     "  loop status [--tv <url>] [--json]\n"
     "                                  Report playback state per TV\n"
+    "  loop export <package.zip> [--profile <name-or-id>] [--json]\n"
+    "                                  Write the current profile (or the named\n"
+    "                                  one) as a shareable package: a zip with\n"
+    "                                  playlist.json rewritten to relative\n"
+    "                                  paths and the media files inside\n"
+    "  loop import <package.zip> --into <folder> [--replace] [--json]\n"
+    "                                  Unpack a package into <folder> and add\n"
+    "                                  it to the current profile; --replace\n"
+    "                                  replaces the current playlist instead\n"
+    "                                  of adding to it (ask first: its items\n"
+    "                                  are lost). Media named in the package\n"
+    "                                  but not carried in it are listed\n"
     "\n"
     "Exit code 0 means the command did its job; 1 means it could not.\n";
 
@@ -108,6 +120,21 @@ int runCli(Backend &backend, const QStringList &args) {
             const QVariantMap profile = entry.toMap();
             if (profile.value("id").toString() == wanted || profile.value("name").toString() == wanted)
                 return profile.value("id").toString();
+        }
+        return {};
+    };
+
+    // The first argument that is not a flag or a flag's value.
+    auto positionalArg = [&]() -> QString {
+        for (int i = 2; i < args.size(); ++i) {
+            const QString arg = args.at(i);
+            if (arg.startsWith(QLatin1Char('-'))) {
+                if (arg == "--into" || arg == "--profile" || arg == "--tv" || arg == "--watch-folder"
+                    || arg == "--timeout")
+                    ++i;
+                continue;
+            }
+            return arg;
         }
         return {};
     };
@@ -304,6 +331,74 @@ int runCli(Backend &backend, const QStringList &args) {
         if (json)
             printJson({{"tvs", list}});
         return queried > 0 ? 0 : 1;
+    }
+
+    if (command == "export" || command == "import") {
+        backend.loadPlaylist();
+        const QString zipPath = positionalArg();
+        if (zipPath.isEmpty()) {
+            std::fprintf(stderr, "Usage: loop %s <package.zip>%s\n", qPrintable(command),
+                         command == "import" ? " --into <folder> [--replace]" : " [--profile <name-or-id>]");
+            return 1;
+        }
+        auto missingJson = [&]() {
+            QJsonArray list;
+            for (const QString &path : backend.packageMissing())
+                list.append(path);
+            return list;
+        };
+        auto printMissing = [&]() {
+            for (const QString &path : backend.packageMissing())
+                std::fprintf(stderr, "Missing: %s\n", qPrintable(path));
+        };
+        if (command == "export") {
+            const QString profileOption = flagValue(args, "--profile");
+            const QString wantedProfile = resolveProfile(profileOption);
+            if (!profileOption.isEmpty() && wantedProfile.isEmpty()) {
+                std::fprintf(stderr, "No saved profile named %s.\n", qPrintable(profileOption));
+                return 1;
+            }
+            if (!wantedProfile.isEmpty())
+                backend.setCurrentProfile(wantedProfile);
+            const bool ok = backend.exportPackage(zipPath);
+            if (json) {
+                printJson({{"ok", ok && backend.packageMissing().isEmpty()},
+                           {"path", zipPath},
+                           {"items", backend.items().size()},
+                           {"missing", missingJson()}});
+            } else if (ok) {
+                std::printf("Exported the current playlist to %s\n", qPrintable(zipPath));
+                printMissing();
+            } else {
+                std::fprintf(stderr, "Could not write %s\n", qPrintable(zipPath));
+            }
+            return ok && backend.packageMissing().isEmpty() ? 0 : 1;
+        }
+        const QString into = flagValue(args, "--into");
+        if (into.isEmpty()) {
+            std::fprintf(stderr, "Usage: loop import <package.zip> --into <folder> [--replace]\n");
+            return 1;
+        }
+        const bool replace = args.contains("--replace");
+        if (replace && !backend.items().isEmpty())
+            std::fprintf(stderr, "Replacing the current playlist (%d item(s)) with %s.\n",
+                         int(backend.items().size()), qPrintable(zipPath));
+        const bool ok = backend.importPackage(zipPath, into, replace);
+        if (json) {
+            printJson({{"ok", ok},
+                       {"path", zipPath},
+                       {"into", into},
+                       {"replaced", replace},
+                       {"items", backend.items().size()},
+                       {"missing", missingJson()}});
+        } else if (ok) {
+            std::printf("Imported %s into %s and the current playlist (%s).\n", qPrintable(zipPath),
+                        qPrintable(into), replace ? "replacing it" : "adding to it");
+            printMissing();
+        } else {
+            std::fprintf(stderr, "Could not import %s\n", qPrintable(zipPath));
+        }
+        return ok && backend.packageMissing().isEmpty() ? 0 : 1;
     }
 
     std::fprintf(stderr, "%s", usageText);

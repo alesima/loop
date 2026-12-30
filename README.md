@@ -133,6 +133,8 @@ For scripts and agents; every command takes `--json` and exits 0 or 1.
 | `loop play [--profile <name-or-id>] [--watch-folder <path>]` | Start signage and stay running (Ctrl+C stops); each TV shows its assigned profile, or only the `--profile` TVs with that flag; with a watch folder, dropped files re-render and replay by themselves |
 | `loop stop` | Stop signage on one TV (`--tv`) or every found TV |
 | `loop status` | Report playback state per TV, with its assigned profile |
+| `loop export <package.zip> [--profile <name-or-id>]` | Write the current profile as a shareable package (zip: `playlist.json` with relative paths + the media files; text/clock slides travel in the JSON) |
+| `loop import <package.zip> --into <folder> [--replace]` | Unpack a package into the folder and add it to the current profile; `--replace` replaces the current playlist (that flag is the confirmation). Media named in the package but not carried in it are listed as missing, on stderr and in `--json` |
 
 `--tv <description-url>` targets one TV without scanning, e.g.
 `loop status --tv http://192.168.1.11:9197/dmr`. With `play`, `--profile`

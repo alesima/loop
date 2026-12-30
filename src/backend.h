@@ -45,12 +45,27 @@ class Backend : public QObject {
     Q_PROPERTY(bool watchFolderEnabled READ watchFolderEnabled WRITE setWatchFolderEnabled NOTIFY watchFolderChanged)
     Q_PROPERTY(QString watchStatusText READ watchStatusText NOTIFY watchFolderChanged)
     Q_PROPERTY(bool watchFolderProblem READ watchFolderProblem NOTIFY watchFolderChanged)
+    Q_PROPERTY(bool scheduleEnabled READ scheduleEnabled WRITE setScheduleEnabled NOTIFY scheduleChanged)
+    Q_PROPERTY(int scheduleStartHour READ scheduleStartHour WRITE setScheduleStartHour NOTIFY scheduleChanged)
+    Q_PROPERTY(int scheduleStartMinute READ scheduleStartMinute WRITE setScheduleStartMinute NOTIFY scheduleChanged)
+    Q_PROPERTY(int scheduleEndHour READ scheduleEndHour WRITE setScheduleEndHour NOTIFY scheduleChanged)
+    Q_PROPERTY(int scheduleEndMinute READ scheduleEndMinute WRITE setScheduleEndMinute NOTIFY scheduleChanged)
+    Q_PROPERTY(QVariantList scheduleDays READ scheduleDays NOTIFY scheduleChanged)
+    Q_PROPERTY(bool scheduleActiveNow READ scheduleActiveNow NOTIFY scheduleChanged)
+    Q_PROPERTY(bool signageWanted READ signageWanted NOTIFY scheduleChanged)
+    Q_PROPERTY(bool waitingForSchedule READ waitingForSchedule NOTIFY scheduleChanged)
     Q_PROPERTY(QString backgroundTrack READ backgroundTrack NOTIFY settingsChanged)
     Q_PROPERTY(QVariantList profiles READ profiles NOTIFY profilesChanged)
     Q_PROPERTY(QStringList profileNames READ profileNames NOTIFY profilesChanged)
     Q_PROPERTY(QString currentProfileId READ currentProfileId NOTIFY profilesChanged)
     Q_PROPERTY(QString currentProfileName READ currentProfileName NOTIFY profilesChanged)
     Q_PROPERTY(int currentProfileIndex READ currentProfileIndex NOTIFY profilesChanged)
+    // The style the next text or clock slide starts from: the last one used
+    // in the profile in view, or the defaults before any slide was styled.
+    Q_PROPERTY(QString lastSlideBackground READ lastSlideBackground NOTIFY slideStyleChanged)
+    Q_PROPERTY(QString lastSlideTextColor READ lastSlideTextColor NOTIFY slideStyleChanged)
+    Q_PROPERTY(int lastSlideScale READ lastSlideScale NOTIFY slideStyleChanged)
+    Q_PROPERTY(QString lastSlideLayout READ lastSlideLayout NOTIFY slideStyleChanged)
 
 public:
     explicit Backend(FilePicker *picker = nullptr, const QString &appDataDir = {}, QObject *parent = nullptr);
@@ -85,6 +100,21 @@ public:
     Q_INVOKABLE void setWatchFolderEnabled(bool enabled);
     QString watchStatusText() const { return m_watchStatusText; }
     bool watchFolderProblem() const { return m_watchProblem; }
+    bool signageWanted() const { return m_wantSignage; }
+    void setSignageWanted(bool wanted);
+    bool waitingForSchedule() const { return m_state == State::Waiting; }
+    bool scheduleEnabled() const { return m_schedule.enabled; }
+    void setScheduleEnabled(bool enabled);
+    int scheduleStartHour() const { return m_schedule.startMin / 60; }
+    void setScheduleStartHour(int hour);
+    int scheduleStartMinute() const { return m_schedule.startMin % 60; }
+    void setScheduleStartMinute(int minute);
+    int scheduleEndHour() const { return m_schedule.endMin / 60; }
+    void setScheduleEndHour(int hour);
+    int scheduleEndMinute() const { return m_schedule.endMin % 60; }
+    void setScheduleEndMinute(int minute);
+    QVariantList scheduleDays() const;
+    bool scheduleActiveNow() const { return m_scheduleActiveNow; }
     QString backgroundTrack() const;
 
     QVariantList profiles() const { return m_profilesCache; }
@@ -92,6 +122,10 @@ public:
     QString currentProfileId() const { return m_currentProfileId; }
     QString currentProfileName() const;
     int currentProfileIndex() const;
+    QString lastSlideBackground() const;
+    QString lastSlideTextColor() const;
+    int lastSlideScale() const;
+    QString lastSlideLayout() const;
     Q_INVOKABLE QString addProfile(const QString &name);
     Q_INVOKABLE void renameProfile(const QString &profileId, const QString &name);
     Q_INVOKABLE void removeProfile(const QString &profileId);
@@ -128,11 +162,37 @@ public:
     // A playlist item by http(s) URL: downloaded into the remote cache at
     // render time, then treated as the local file it landed as.
     Q_INVOKABLE void addMediaUrl(const QString &url);
+    // A slide added without a style inherits the last style used in this
+    // profile (the defaults before the first styled slide); the styled
+    // overloads are what the dialogs call, so what the user picked there
+    // becomes the style the next slide starts from. Colors are "#rrggbb"
+    // (a named color is accepted too), scale is a percentage of the usual
+    // font sizes, and layout is "center" or "lower-third".
     Q_INVOKABLE void addTextSlide(const QString &title, const QString &text, int duration);
+    Q_INVOKABLE void addTextSlide(const QString &title, const QString &text, int duration,
+                                  const QString &slideBackground, const QString &slideTextColor,
+                                  int slideScale, const QString &slideLayout);
     // refreshSec 0 means "whenever the formatted lines change" (see
     // secondsUntilClockChange); a positive value is a minimum spacing.
     Q_INVOKABLE void addClockSlide(const QString &timeFormat, const QString &dateFormat, int duration,
                                    int refreshSec);
+    Q_INVOKABLE void addClockSlide(const QString &timeFormat, const QString &dateFormat, int duration,
+                                   int refreshSec, const QString &slideBackground,
+                                   const QString &slideTextColor, int slideScale,
+                                   const QString &slideLayout);
+    // Editing an existing slide in place (the dialogs' Edit), and restyling
+    // one without touching its words. Style setters ignore items that are
+    // not drawn as text.
+    Q_INVOKABLE void setTextSlide(int index, const QString &title, const QString &text, int duration,
+                                  const QString &slideBackground, const QString &slideTextColor,
+                                  int slideScale, const QString &slideLayout);
+    Q_INVOKABLE void setClockSlide(int index, const QString &timeFormat, const QString &dateFormat,
+                                   int duration, int refreshSec, const QString &slideBackground,
+                                   const QString &slideTextColor, int slideScale,
+                                   const QString &slideLayout);
+    Q_INVOKABLE void setItemSlideStyle(int index, const QString &slideBackground,
+                                       const QString &slideTextColor, int slideScale,
+                                       const QString &slideLayout);
     Q_INVOKABLE void removeItem(int index);
     Q_INVOKABLE void moveItem(int index, int delta);
     Q_INVOKABLE void setItemDuration(int index, int seconds);
@@ -148,6 +208,35 @@ public:
     Q_INVOKABLE void setMonitoring(bool active);
     Q_INVOKABLE void chooseWatchFolder();
     Q_INVOKABLE void setWatchFolder(const QString &path);
+    Q_INVOKABLE void setScheduleDay(int index, bool enabled);
+    Q_INVOKABLE void evaluateSchedule();
+
+    // The weekly showing window, Monday first. Start after end means the
+    // window runs overnight into the next day; equal start and end means
+    // the whole of each listed day.
+    struct Schedule {
+        bool enabled = false;
+        int startMin = 8 * 60;
+        int endMin = 18 * 60;
+        bool days[7] = {true, true, true, true, true, false, false};
+    };
+    static bool isWithinSchedule(const Schedule &schedule, const QDateTime &when);
+
+    // The user systemd service, as pure text and file work: the CLI passes
+    // the real config directory and systemctl, tests pass their own.
+    struct ServiceInfo {
+        bool installed = false;
+        bool enabled = false;
+        bool active = false;
+        QString unitPath;
+    };
+    static QString serviceUnitContents(const QString &executablePath);
+    static QString serviceUnitPath(const QString &configHome);
+    static bool installServiceUnit(const QString &configHome, const QString &executablePath,
+                                   const QString &systemctl, QString *error = nullptr);
+    static bool uninstallServiceUnit(const QString &configHome, const QString &systemctl,
+                                     QString *error = nullptr);
+    static ServiceInfo serviceStatus(const QString &configHome, const QString &systemctl);
     // The profile's background audio track: an audio file mixed over the
     // whole rendered loop (empty = the videos' own sound, as before).
     Q_INVOKABLE void chooseBackgroundTrack();
@@ -216,6 +305,16 @@ public:
     static QStringList textSegmentArgs(const QString &out, const QString &titleFile, const QString &bodyFile,
                                        const QString &boldFont, const QString &regularFont, int duration, int w,
                                        int h);
+    static QStringList textSegmentArgs(const QString &out, const QString &titleFile, const QString &bodyFile,
+                                       const QString &boldFont, const QString &regularFont, int duration, int w,
+                                       int h, const QString &slideBackground, const QString &slideTextColor,
+                                       int slideScale, const QString &slideLayout, int bodyLines = 1);
+    // The style values a slide carries, normalized the way a saved playlist
+    // is read: an unusable color falls back, an unknown layout is centered,
+    // and the size is clamped to the range the dialogs offer.
+    static QString normalizedSlideColor(const QString &color, const QString &fallback);
+    static QString normalizedSlideLayout(const QString &layout);
+    static int normalizedSlideScale(int scalePercent);
     static QString concatListText(const QStringList &segments);
     static QStringList rotationArgs(const QString &loopPath, const QString &outPath, double offsetSec);
     // Whether a path names a supported background-track audio file. Kept
@@ -286,7 +385,9 @@ signals:
     void settingsChanged();
     void statusChanged();
     void watchFolderChanged();
+    void scheduleChanged();
     void profilesChanged();
+    void slideStyleChanged();
     void scanFinished();
     void renderFinished(bool ok);
     void signageFinished(bool ok);
@@ -307,6 +408,13 @@ private:
         bool kenBurns = true; // images only: this photo drifts when the playlist allows it
         QString kenBurnsDirection = "in"; // in, out, left, or right
         bool fromWatch = false; // the watch folder owns this item: its removal leaves the playlist
+        // How a text or clock slide is drawn. The defaults are the one look
+        // every slide had before styles existed: dark ground, white words,
+        // usual sizes, centered.
+        QString slideBackground = QStringLiteral("#14171d");
+        QString slideTextColor = QStringLiteral("#ffffff");
+        int slideScale = 100; // percent of the usual font sizes
+        QString slideLayout = QStringLiteral("center"); // center or lower-third
     };
     // One named playlist: its items and its own render settings (transition,
     // photo motion, watch folder), dirtied by any edit to them. The rendered
@@ -322,6 +430,13 @@ private:
         bool watchFolderEnabled = false;
         QString backgroundTrack; // audio file mixed over the loop; empty = none
         bool dirty = true; // a rendered loop.mp4 is not current for these items/settings
+        // The style the next slide added to this profile starts from: the
+        // last one a slide here was given (or edited to), kept with the
+        // profile so a restart starts from the same identity.
+        QString lastSlideBackground = QStringLiteral("#14171d");
+        QString lastSlideTextColor = QStringLiteral("#ffffff");
+        int lastSlideScale = 100;
+        QString lastSlideLayout = QStringLiteral("center");
     };
     struct Tv {
         QString name;
@@ -359,7 +474,7 @@ private:
         qint64 mtime = 0;
         bool has = false;
     };
-    enum class State { Idle, Scanning, Ready, Working, Rendering, Rendered, Signage, Stopped, Error };
+    enum class State { Idle, Scanning, Ready, Working, Rendering, Rendered, Signage, Waiting, Stopped, Error };
     // A clock refresh renders to a staged file beside the loop instead of
     // over it, so the TV keeps playing the old loop undisturbed; the staged
     // file takes over at the next natural loop replay.
@@ -384,6 +499,8 @@ private:
     QVector<Item> &currentItems();
     void markDirty(const QString &profileId);
     void markCurrentDirty();
+    void rememberSlideStyle(const QString &slideBackground, const QString &slideTextColor, int slideScale,
+                            const QString &slideLayout);
     QString uniqueProfileName(const QString &base, const QString &ignoreProfileId) const;
     QString resolvedProfileId(const Tv &tv) const;
     void applyTvProfileAssignments();
@@ -429,6 +546,15 @@ private:
     void startRender();
     void runNextJob();
     void finishRender(bool ok, int errorCode = -11, const QString &errorArg = {});
+    void loadSettings();
+    void saveSettings();
+    bool reloadSettingsIfChanged();
+    QString settingsPath() const;
+    // Stops the TVs and the server without a deliberate stop's forgetting:
+    // the schedule ended, so the intent and the saved position survive
+    // until the next window. A deliberate external stop passes forget=true.
+    void stopPlayback(bool forgetPosition = false);
+    void sendStopToActive(const QVector<ActiveTv> &active);
     bool isDynamicItem(const Item &item) const;
     QString effectiveTimeFormat(const Item &item) const;
     QString effectiveDateFormat(const Item &item) const;
@@ -453,6 +579,11 @@ private:
 
     FilePicker *m_picker = nullptr;
     LoopServer *m_server = nullptr;
+    QTimer *m_scheduleTimer = nullptr;
+    Schedule m_schedule;
+    bool m_scheduleActiveNow = true;
+    bool m_wantSignage = false;
+    qint64 m_settingsMtime = 0;
     QNetworkAccessManager *m_net = nullptr;
     QUdpSocket *m_ssdp = nullptr;
     QTimer *m_ssdpTimer = nullptr;

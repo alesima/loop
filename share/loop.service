@@ -1,0 +1,13 @@
+[Unit]
+Description=Loop digital signage
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/loop play
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

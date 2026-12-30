@@ -125,6 +125,9 @@ public:
         const std::function<void(bool, const QString &, const QString &, const QString &, const QString &)> &done);
 
     Q_INVOKABLE void addMedia();
+    // A playlist item by http(s) URL: downloaded into the remote cache at
+    // render time, then treated as the local file it landed as.
+    Q_INVOKABLE void addMediaUrl(const QString &url);
     Q_INVOKABLE void addTextSlide(const QString &title, const QString &text, int duration);
     // refreshSec 0 means "whenever the formatted lines change" (see
     // secondsUntilClockChange); a positive value is a minimum spacing.
@@ -155,8 +158,27 @@ public:
     Q_INVOKABLE void setTvMuted(int index, bool muted);
     Q_INVOKABLE void refreshTvVolume(int index);
 
+    // Bounds on a render-time remote download: a slow or huge URL fails its
+    // item instead of stalling the render or filling the disk.
+    static constexpr qint64 kRemoteMaxBytes = 200LL * 1024 * 1024;
+    static constexpr int kRemoteTimeoutMs = 15000;
+    // Shrink the bounds above; exists so tests can use a tiny limit.
+    void setRemoteMaxBytes(qint64 maxBytes);
+    void setRemoteTimeoutMs(int timeoutMs);
+
     // Pure helpers, tested without any device or running ffmpeg.
     static QString kindForPath(const QString &path);
+    static QString kindForUrl(const QUrl &url);
+    // An http(s) URL naming a supported image or video by its path suffix.
+    static bool isRemoteUrl(const QString &url);
+    // The cache key of a URL: a hash of the whole URL, query included, so
+    // two links to one file with different tokens cache side by side.
+    static QString remoteCacheKey(const QString &url);
+    // Whether a cached file still matches what the server advertises: an
+    // ETag present on both sides must match, and a size the server sends
+    // must match the cached file's. No signal at all is never fresh.
+    static bool remoteCacheFresh(const QString &cachedEtag, qint64 cachedSize, const QString &remoteEtag,
+                                 qint64 remoteSize);
     // The stable ids, loop file names, and server routes of the profiles:
     // the migrated single playlist keeps the id "default", its file name
     // loop.mp4, and its route /loop.mp4, so nothing that pointed at the
@@ -272,7 +294,8 @@ signals:
 private:
     struct Item {
         QString kind; // image, video, text, clock
-        QString path; // empty for text and clock
+        QString path; // empty for text and clock; the cache file for a remote item
+        QString remoteUrl; // http(s) source of a remote item; empty for local ones
         QString title;
         QString text;
         QString timeFormat; // clock only: Qt format for the big line
@@ -374,6 +397,21 @@ private:
     void soapCall(const QString &controlUrl, const QString &action, const QString &inner, ReplyCallback callback,
                   const QString &service = QStringLiteral("AVTransport:1"));
     void httpGet(const QUrl &url, ReplyCallback callback);
+    QString remoteCacheDir() const;
+    QString remoteCachePath(const QString &url) const;
+    bool appendRemoteItem(const QUrl &url);
+    // Downloads every remote URL queued for the pending render, one at a
+    // time; a failure aborts the render through failRemoteRender.
+    void resolveRemoteItems();
+    void failRemoteRender(const QString &url);
+    void ensureRemoteCached(const QString &url, const std::function<void(bool)> &done);
+    void downloadRemote(const QString &url, const QString &path, const QString &etag,
+                        const std::function<void(bool)> &done);
+    struct RemoteMeta {
+        QString etag;
+    };
+    static RemoteMeta readRemoteMeta(const QString &cachePath);
+    static void writeRemoteMeta(const QString &cachePath, const RemoteMeta &meta);
     void probeMime(const QUrl &url, const std::function<void(const QString &, const QString &)> &done);
     void finishScan();
     void probeHosts();
@@ -390,7 +428,7 @@ private:
     void startCasting(const QStringList &profileIds);
     void startRender();
     void runNextJob();
-    void finishRender(bool ok);
+    void finishRender(bool ok, int errorCode = -11, const QString &errorArg = {});
     bool isDynamicItem(const Item &item) const;
     QString effectiveTimeFormat(const Item &item) const;
     QString effectiveDateFormat(const Item &item) const;
@@ -470,6 +508,9 @@ private:
     bool m_signageAfterRender = false;
     QStringList m_renderQueue; // profile ids still waiting for their render
     QString m_renderProfileId; // the profile the running jobs belong to
+    QStringList m_remoteQueue; // remote URLs still to resolve before that render
+    qint64 m_remoteMaxBytes = kRemoteMaxBytes;
+    int m_remoteTimeoutMs = kRemoteTimeoutMs;
 
     bool m_signage = false;
     // One saved position per profile: an offset into that profile's

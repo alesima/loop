@@ -2,6 +2,7 @@
 
 #include <QColor>
 #include <QDateTime>
+#include <QCryptographicHash>
 #include <algorithm>
 #include <cmath>
 #include <memory>
@@ -293,6 +294,10 @@ void Backend::refreshStatus() {
             text = tr("None of those files is a supported image or video.");
         else if (m_errorCode == -11)
             text = tr("Rendering failed. Check the files can be read by ffmpeg.");
+        else if (m_errorCode == -12)
+            text = tr("Could not download a playlist item: %1").arg(m_errorArg);
+        else if (m_errorCode == -13)
+            text = tr("That URL is not a supported image or video.");
         else
             text = tr("Something went wrong. Check that the TV is on and on the same network.");
         break;
@@ -992,13 +997,21 @@ void Backend::loadPlaylist() {
     m_pendingClockRefresh = false;
     m_pendingClockProfileId.clear();
     m_clockRefreshFailedProfiles.clear();
-    auto parseItems = [](const QJsonArray &array) {
+    auto parseItems = [this](const QJsonArray &array) {
         QVector<Item> items;
         for (const QJsonValue &value : array) {
             const QJsonObject object = value.toObject();
             Item item;
             item.kind = object.value("kind").toString();
             item.path = object.value("path").toString();
+            // A remote item keeps its URL, not its cache path: the cache
+            // file is re-derived from the URL, so a moved data directory or
+            // a cleaned cache re-downloads instead of losing the item.
+            item.remoteUrl = object.value("url").toString().trimmed();
+            if (!item.remoteUrl.isEmpty() && isRemoteUrl(item.remoteUrl))
+                item.path = remoteCachePath(item.remoteUrl);
+            else
+                item.remoteUrl.clear();
             item.title = object.value("title").toString();
             item.text = object.value("text").toString();
             item.timeFormat = object.value("timeFormat").toString();
@@ -1151,6 +1164,7 @@ void Backend::savePlaylist() {
         for (const Item &item : profile.items) {
             array.append(QJsonObject{{"kind", item.kind},
                                      {"path", item.path},
+                                     {"url", item.remoteUrl},
                                      {"title", item.title},
                                      {"text", item.text},
                                      {"timeFormat", item.timeFormat},
@@ -1438,6 +1452,8 @@ void Backend::rebuildItemsCache() {
         } else if (item.kind == "text") {
             if (title.isEmpty())
                 title = item.text.split('\n').value(0);
+        } else if (title.isEmpty() && !item.remoteUrl.isEmpty()) {
+            title = QFileInfo(QUrl(item.remoteUrl).path()).fileName();
         } else if (title.isEmpty()) {
             title = QFileInfo(item.path).fileName();
         }
@@ -1451,6 +1467,8 @@ void Backend::rebuildItemsCache() {
                                  {"rawTitle", item.title},
                                  {"rawText", item.text},
                                  {"path", item.path},
+                                 {"url", item.remoteUrl},
+                                 {"remote", !item.remoteUrl.isEmpty()},
                                  {"timeFormat", item.timeFormat},
                                  {"dateFormat", item.dateFormat},
                                  {"refresh", item.refreshSec},
@@ -1463,7 +1481,7 @@ void Backend::rebuildItemsCache() {
                                  {"slideTextColor", item.slideTextColor},
                                  {"slideScale", item.slideScale},
                                  {"slideLayout", item.slideLayout},
-                                 {"missing", item.kind != "text" && item.kind != "clock"
+                                 {"missing", item.kind != "text" && item.kind != "clock" && item.remoteUrl.isEmpty()
                                                && !QFileInfo::exists(item.path)}});
     }
     m_itemsCache = cache;
@@ -1502,6 +1520,47 @@ QString Backend::kindForPath(const QString &path) {
     if (suffixIn(path, {"mp4", "mkv", "mov", "avi", "webm", "m4v", "mpg", "mpeg"}))
         return "video";
     return {};
+}
+
+QString Backend::kindForUrl(const QUrl &url) {
+    // QUrl::path() drops the query, so a signed link still names its suffix.
+    return kindForPath(url.path());
+}
+
+bool Backend::isRemoteUrl(const QString &urlText) {
+    const QUrl url(urlText.trimmed());
+    if (url.scheme() != "http" && url.scheme() != "https")
+        return false;
+    if (url.host().isEmpty())
+        return false;
+    return !kindForUrl(url).isEmpty();
+}
+
+QString Backend::remoteCacheKey(const QString &url) {
+    return QString(QCryptographicHash::hash(url.toUtf8(), QCryptographicHash::Sha256).toHex());
+}
+
+bool Backend::remoteCacheFresh(const QString &cachedEtag, qint64 cachedSize, const QString &remoteEtag,
+                               qint64 remoteSize) {
+    if (cachedSize < 0)
+        return false;
+    if (!cachedEtag.isEmpty() && !remoteEtag.isEmpty() && cachedEtag != remoteEtag)
+        return false;
+    if (remoteSize >= 0)
+        return remoteSize == cachedSize;
+    return !remoteEtag.isEmpty() && remoteEtag == cachedEtag;
+}
+
+void Backend::setRemoteMaxBytes(qint64 maxBytes) {
+    if (maxBytes <= 0)
+        return;
+    m_remoteMaxBytes = maxBytes;
+}
+
+void Backend::setRemoteTimeoutMs(int timeoutMs) {
+    if (timeoutMs <= 0)
+        return;
+    m_remoteTimeoutMs = timeoutMs;
 }
 
 bool Backend::isAudioPath(const QString &path) {
@@ -1558,6 +1617,12 @@ void Backend::addMedia() {
 void Backend::addMediaUrls(const QList<QUrl> &urls) {
     int added = 0;
     for (const QUrl &url : urls) {
+        // A picker can hand back web links as well as files; both are items.
+        if (url.scheme() == "http" || url.scheme() == "https") {
+            if (appendRemoteItem(url))
+                ++added;
+            continue;
+        }
         const QString path = url.toLocalFile();
         const QString kind = kindForPath(path);
         if (kind.isEmpty() || !QFileInfo::exists(path))
@@ -1572,6 +1637,32 @@ void Backend::addMediaUrls(const QList<QUrl> &urls) {
     if (added == 0) {
         if (!urls.isEmpty())
             setState(State::Error, -10);
+        return;
+    }
+    markCurrentDirty();
+    rebuildItemsCache();
+    savePlaylist();
+    if (m_state == State::Error || m_state == State::Idle)
+        setState(State::Idle);
+}
+
+bool Backend::appendRemoteItem(const QUrl &url) {
+    if (!isRemoteUrl(url.toString()))
+        return false;
+    Item item;
+    item.kind = kindForUrl(url);
+    item.remoteUrl = url.toString();
+    // The path is the cache file the render will fill in; nothing is
+    // downloaded until then.
+    item.path = remoteCachePath(item.remoteUrl);
+    item.duration = item.kind == "image" ? 8 : 0;
+    currentItems().append(item);
+    return true;
+}
+
+void Backend::addMediaUrl(const QString &urlText) {
+    if (!appendRemoteItem(QUrl(urlText.trimmed()))) {
+        setState(State::Error, -13);
         return;
     }
     markCurrentDirty();
@@ -3118,6 +3209,168 @@ void Backend::httpGet(const QUrl &url, ReplyCallback callback) {
     });
 }
 
+QString Backend::remoteCacheDir() const {
+    // Beside the render cache, not in it: a render clears seg-*.mp4 there,
+    // and a downloaded photo must survive the render that uses it.
+    return appDir() + "/remote-cache";
+}
+
+QString Backend::remoteCachePath(const QString &url) const {
+    const QString suffix = QFileInfo(QUrl(url).path()).suffix().toLower();
+    return remoteCacheDir() + '/' + remoteCacheKey(url) + (suffix.isEmpty() ? QString() : '.' + suffix);
+}
+
+Backend::RemoteMeta Backend::readRemoteMeta(const QString &cachePath) {
+    RemoteMeta meta;
+    QFile file(cachePath + ".json");
+    if (!file.open(QIODevice::ReadOnly))
+        return meta;
+    const QJsonObject object = QJsonDocument::fromJson(file.readAll()).object();
+    meta.etag = object.value("etag").toString();
+    return meta;
+}
+
+void Backend::writeRemoteMeta(const QString &cachePath, const RemoteMeta &meta) {
+    QSaveFile file(cachePath + ".json");
+    if (!file.open(QIODevice::WriteOnly))
+        return;
+    file.write(QJsonDocument(QJsonObject{{"etag", meta.etag}}).toJson());
+    file.commit();
+}
+
+void Backend::ensureRemoteCached(const QString &url, const std::function<void(bool)> &done) {
+    if (!isRemoteUrl(url)) {
+        done(false);
+        return;
+    }
+    QDir().mkpath(remoteCacheDir());
+    const QString path = remoteCachePath(url);
+    if (!QFileInfo::exists(path)) {
+        downloadRemote(url, path, {}, done);
+        return;
+    }
+    const RemoteMeta meta = readRemoteMeta(path);
+    const qint64 cachedSize = QFileInfo(path).size();
+    if (cachedSize <= 0 || cachedSize > m_remoteMaxBytes) {
+        downloadRemote(url, path, meta.etag, done);
+        return;
+    }
+    // Revalidate before touching the body: a HEAD whose ETag and size still
+    // match the cache means the file on disk is the file the URL serves.
+    QNetworkRequest request{QUrl(url)};
+    request.setHeader(QNetworkRequest::UserAgentHeader, "Loop/0.1.0");
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+    request.setTransferTimeout(m_remoteTimeoutMs);
+    if (!meta.etag.isEmpty())
+        request.setRawHeader("If-None-Match", meta.etag.toUtf8());
+    QNetworkReply *reply = m_net->head(request);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, url, path, meta, cachedSize, done] {
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const QString etag = QString::fromUtf8(reply->rawHeader("ETag"));
+        bool numeric = false;
+        const qint64 remoteSize = reply->header(QNetworkRequest::ContentLengthHeader).toLongLong(&numeric);
+        const bool transportOk = reply->error() == QNetworkReply::NoError;
+        reply->deleteLater();
+        if (transportOk && status == 304) {
+            done(true);
+            return;
+        }
+        if (transportOk && status == 200
+            && remoteCacheFresh(meta.etag, cachedSize, etag, numeric ? remoteSize : -1)) {
+            done(true);
+            return;
+        }
+        // Changed or unadvertised: download. A server refusing HEAD (405,
+        // 501) gets the same conditional download instead of a failure; a
+        // real error such as 404 or 500 fails the item.
+        if ((transportOk && status == 200) || status == 405 || status == 501) {
+            downloadRemote(url, path, meta.etag, done);
+            return;
+        }
+        done(false);
+    });
+}
+
+void Backend::downloadRemote(const QString &url, const QString &path, const QString &etag,
+                             const std::function<void(bool)> &done) {
+    QNetworkRequest request{QUrl(url)};
+    request.setHeader(QNetworkRequest::UserAgentHeader, "Loop/0.1.0");
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+    request.setTransferTimeout(m_remoteTimeoutMs);
+    if (!etag.isEmpty())
+        request.setRawHeader("If-None-Match", etag.toUtf8());
+    const QString tmp = path + ".tmp";
+    auto file = std::make_shared<QFile>(tmp);
+    if (!file->open(QIODevice::WriteOnly)) {
+        done(false);
+        return;
+    }
+    auto total = std::make_shared<qint64>(0);
+    QNetworkReply *reply = m_net->get(request);
+    connect(reply, &QNetworkReply::readyRead, this, [this, reply, file, total] {
+        while (reply->bytesAvailable() > 0) {
+            const QByteArray chunk = reply->read(qMin<qint64>(reply->bytesAvailable(), 64 * 1024));
+            *total += chunk.size();
+            if (*total > m_remoteMaxBytes) {
+                reply->abort();
+                return;
+            }
+            file->write(chunk);
+        }
+    });
+    connect(reply, &QNetworkReply::finished, this, [this, reply, file, tmp, path, done] {
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const QString newEtag = QString::fromUtf8(reply->rawHeader("ETag"));
+        const bool ok = reply->error() == QNetworkReply::NoError && status == 200;
+        const bool notModified = reply->error() == QNetworkReply::NoError && status == 304;
+        reply->deleteLater();
+        file->close();
+        if (notModified && QFileInfo::exists(path)) {
+            QFile::remove(tmp);
+            done(true);
+            return;
+        }
+        if (!ok || QFileInfo(tmp).size() > m_remoteMaxBytes) {
+            // The old cache file, if any, is untouched: a failed download
+            // never replaces a good copy with a partial one.
+            QFile::remove(tmp);
+            done(false);
+            return;
+        }
+        QFile::remove(path);
+        if (!QFile::rename(tmp, path)) {
+            QFile::remove(tmp);
+            done(false);
+            return;
+        }
+        writeRemoteMeta(path, RemoteMeta{newEtag});
+        done(true);
+    });
+}
+
+void Backend::resolveRemoteItems() {
+    if (m_remoteQueue.isEmpty()) {
+        startNextProfileRender();
+        return;
+    }
+    const QString url = m_remoteQueue.takeFirst();
+    ensureRemoteCached(url, [this, url](bool ok) {
+        if (!ok) {
+            failRemoteRender(url);
+            return;
+        }
+        resolveRemoteItems();
+    });
+}
+
+void Backend::failRemoteRender(const QString &url) {
+    // The item failed before ffmpeg started, so finishing the render as
+    // failed is also what keeps the previous good loop in place.
+    m_remoteQueue.clear();
+    m_renderMode = RenderMode::Normal;
+    finishRender(false, -12, url);
+}
+
 void Backend::soapCall(const QString &controlUrl, const QString &action, const QString &inner,
                        ReplyCallback callback, const QString &service) {
     if (controlUrl.isEmpty()) {
@@ -3376,7 +3629,10 @@ bool Backend::queueRender(const QStringList &profileIds) {
             }
         }
         for (const Item &item : profile->items) {
-            if (item.kind != "text" && item.kind != "clock" && !QFileInfo::exists(item.path)) {
+            // A remote item's cache file exists only after its download at
+            // render time, so only local files are checked here.
+            if (item.kind != "text" && item.kind != "clock" && item.remoteUrl.isEmpty()
+                && !QFileInfo::exists(item.path)) {
                 setState(State::Error, -8, QFileInfo(item.path).fileName());
                 emit renderFinished(false);
                 return false;
@@ -3405,7 +3661,25 @@ bool Backend::queueRender(const QStringList &profileIds) {
         return false;
     }
     m_renderQueue = ids;
-    startNextProfileRender();
+    QStringList remoteUrls;
+    for (const QString &id : ids) {
+        for (const Item &item : profileById(id)->items) {
+            if (!item.remoteUrl.isEmpty() && !remoteUrls.contains(item.remoteUrl))
+                remoteUrls.append(item.remoteUrl);
+        }
+    }
+    if (remoteUrls.isEmpty()) {
+        startNextProfileRender();
+        return true;
+    }
+    // Download first, render after: resolving here keeps m_rendering true
+    // from this call on, so signage and watch-folder callers that check it
+    // right after queueRender see the render as started.
+    m_remoteQueue = remoteUrls;
+    m_rendering = true;
+    emit renderingChanged();
+    setState(State::Rendering);
+    resolveRemoteItems();
     return true;
 }
 
@@ -3615,7 +3889,7 @@ void Backend::handleJobFinished(int exitCode, QProcess::ExitStatus exitStatus) {
     runNextJob();
 }
 
-void Backend::finishRender(bool ok) {
+void Backend::finishRender(bool ok, int errorCode, const QString &errorArg) {
     if (m_process->state() != QProcess::NotRunning)
         m_process->kill();
     const QString finishedProfileId = m_renderProfileId;
@@ -3678,7 +3952,7 @@ void Backend::finishRender(bool ok) {
         const bool signageWasPending = m_signageAfterRender;
         m_signageAfterRender = false;
         m_watchRefreshAfterRender = false;
-        setState(State::Error, -11);
+        setState(State::Error, errorCode, errorArg);
         refreshPreview();
         emit renderFinished(false);
         if (signageWasPending)

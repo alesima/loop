@@ -30,7 +30,10 @@ stream; Loop renders a playlist into a stream worth leaving on all day.
    slide had, and a new slide starts from the last style used in its
    profile. Reorder
    with Up/Down, remove with the button or `Delete`. The playlist is saved
-   as you edit it.
+   as you edit it. A photo or video may also come from an http(s) URL
+   (**Add URL**): it is downloaded into a cache when the loop renders
+   (revalidated by ETag and size on later renders, with a timeout and a size
+   limit) and from then on renders as that cached file.
 2. **Render.** Press **Render loop** and ffmpeg turns every item of the
    profile in view into a segment at one resolution (720p or 1080p), one
    frame rate, one codec —
@@ -182,6 +185,7 @@ assigns that one TV to the named profile.
 | --- | --- |
 | `Space` | Start or stop signage |
 | `Ctrl+O` | Add media |
+| `Ctrl+U` | Add media by URL |
 | `Ctrl+T` | Add a text slide |
 | `Ctrl+Shift+T` | Add a clock slide |
 | `Delete` | Remove the selected item |
@@ -205,6 +209,9 @@ assigns that one TV to the named profile.
   deleted. Remove it from the list (it is marked *Missing*) or put it back.
   The same message names a background track that was moved or deleted:
   choose it again, or remove it with **Background track → Remove**.
+- **"Could not download a playlist item: …"** The URL behind a remote item
+  could not be fetched (or timed out, or was over the size limit). The loop
+  already on the TVs keeps playing; fix the link or the server and render again.
 - **The Volume slider stays grey.** That TV does not offer DLNA
   RenderingControl volume, so Loop cannot read or set it; the TV's own
   remote still can, and signage plays either way.

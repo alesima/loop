@@ -198,6 +198,64 @@ struct FakeTv {
 };
 
 
+// A tiny HTTP server for one downloadable file, with the counters and the
+// knobs (status, ETag, delay) a remote-cache test needs to turn.
+struct RemoteMediaServer {
+    QTcpServer server;
+    QByteArray body;
+    QString etag = "\"v1\"";
+    int status = 200;
+    int delayMs = 0;
+    int getCount = 0;
+    int headCount = 0;
+    QMap<QTcpSocket *, QByteArray> buffers;
+
+    bool start() {
+        QObject::connect(&server, &QTcpServer::newConnection, [this] {
+            while (server.hasPendingConnections()) {
+                auto *socket = server.nextPendingConnection();
+                QObject::connect(socket, &QTcpSocket::readyRead, &server, [this, socket] { onReady(socket); });
+            }
+        });
+        return server.listen(QHostAddress::LocalHost, 0);
+    }
+    QString url(const QString &path = "/photo.png") const {
+        return "http://127.0.0.1:" + QString::number(server.serverPort()) + path;
+    }
+    void onReady(QTcpSocket *socket) {
+        QByteArray &buffer = buffers[socket];
+        buffer += socket->readAll();
+        const int headerEnd = buffer.indexOf("\r\n\r\n");
+        if (headerEnd < 0)
+            return;
+        const bool head = QString::fromUtf8(buffer.left(headerEnd)).startsWith("HEAD");
+        if (head)
+            ++headCount;
+        else
+            ++getCount;
+        buffers.remove(socket);
+        if (delayMs > 0) {
+            QTimer::singleShot(delayMs, socket, [this, socket, head] { respond(socket, head); });
+            return;
+        }
+        respond(socket, head);
+    }
+    void respond(QTcpSocket *socket, bool head) {
+        if (socket->state() == QAbstractSocket::UnconnectedState)
+            return;
+        const int length = status == 200 ? body.size() : 0;
+        QString headers = "HTTP/1.1 " + QString::number(status) + (status == 200 ? " OK" : " Error")
+                          + "\r\nContent-Length: " + QString::number(length)
+                          + "\r\nContent-Type: image/png\r\n";
+        if (!etag.isEmpty())
+            headers += "ETag: " + etag + "\r\n";
+        headers += "Connection: close\r\n\r\n";
+        socket->write(headers.toUtf8() + (head || status != 200 ? QByteArray() : body));
+        QObject::connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+        socket->disconnectFromHost();
+    }
+};
+
 class FakePicker : public FilePicker {
 public:
     void openMedia() override { opened = true; }
@@ -364,6 +422,116 @@ private slots:
         QCOMPARE(backend.items().first().toMap().value("kind").toString(), QString("image"));
         QCOMPARE(Backend::kindForPath("clip.MKV"), QString("video"));
         QCOMPARE(Backend::kindForPath("song.mp3"), QString());
+    }
+
+    void remoteUrlRendersCachesAndRevalidates() {
+        QVERIFY2(!QStandardPaths::findExecutable("ffmpeg").isEmpty(), "ffmpeg not found");
+        QVERIFY2(!QStandardPaths::findExecutable("ffprobe").isEmpty(), "ffprobe not found");
+        QTemporaryDir dir;
+        const QByteArray png = QByteArray::fromBase64(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg==");
+        QVERIFY(!png.isEmpty());
+        RemoteMediaServer media;
+        media.body = png;
+        QVERIFY(media.start());
+
+        // The cache rules, without a server: only ETag and size agree is fresh.
+        QVERIFY(Backend::isRemoteUrl("https://example.com/a/photo.JPG?token=1"));
+        QVERIFY(!Backend::isRemoteUrl("ftp://example.com/photo.png"));
+        QVERIFY(!Backend::isRemoteUrl("https://example.com/song.mp3"));
+        QCOMPARE(Backend::kindForUrl(QUrl("http://example.com/clip.mp4?token=1")), QString("video"));
+        QVERIFY(Backend::remoteCacheFresh("\"v1\"", png.size(), "\"v1\"", png.size()));
+        QVERIFY(!Backend::remoteCacheFresh("\"v1\"", png.size(), "\"v2\"", png.size()));
+        QVERIFY(!Backend::remoteCacheFresh("\"v1\"", png.size(), "\"v1\"", png.size() + 1));
+        QVERIFY(!Backend::remoteCacheFresh("\"v1\"", -1, "\"v1\"", png.size()));
+        QVERIFY(Backend::remoteCacheKey(media.url()) == Backend::remoteCacheKey(media.url()));
+
+        Backend backend(nullptr, dir.path());
+        backend.loadPlaylist();
+        backend.addMediaUrl("ftp://127.0.0.1/photo.png");
+        QCOMPARE(backend.items().size(), 0);
+        backend.addMediaUrl(media.url());
+        QCOMPARE(backend.items().size(), 1);
+        QCOMPARE(backend.items().first().toMap().value("kind").toString(), QString("image"));
+        QCOMPARE(backend.items().first().toMap().value("url").toString(), media.url());
+        QVERIFY(backend.items().first().toMap().value("remote").toBool());
+        QVERIFY(!backend.items().first().toMap().value("missing").toBool());
+
+        backend.render();
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.rendering() && QFileInfo::exists(dir.filePath("loop.mp4")), 60000);
+        QCOMPARE(media.getCount, 1);
+
+        // The URL, not the cache path, is what a reload puts back.
+        {
+            Backend reloaded(nullptr, dir.path());
+            reloaded.loadPlaylist();
+            QCOMPARE(reloaded.items().size(), 1);
+            QCOMPARE(reloaded.items().first().toMap().value("url").toString(), media.url());
+        }
+
+        // Unchanged ETag and size: revalidated, but the body is not downloaded again.
+        backend.render();
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.rendering() && QFileInfo::exists(dir.filePath("loop.mp4")), 60000);
+        QCOMPARE(media.getCount, 1);
+        QVERIFY(media.headCount >= 1);
+
+        // A changed ETag is a changed file: the body comes down again.
+        media.etag = "\"v2\"";
+        backend.render();
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.rendering() && QFileInfo::exists(dir.filePath("loop.mp4")), 60000);
+        QCOMPARE(media.getCount, 2);
+    }
+
+    void remoteDownloadFailureKeepsPreviousLoop() {
+        QVERIFY2(!QStandardPaths::findExecutable("ffmpeg").isEmpty(), "ffmpeg not found");
+        QVERIFY2(!QStandardPaths::findExecutable("ffprobe").isEmpty(), "ffprobe not found");
+        QTemporaryDir dir;
+        const QByteArray png = QByteArray::fromBase64(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg==");
+        RemoteMediaServer media;
+        media.body = png;
+        QVERIFY(media.start());
+
+        Backend backend(nullptr, dir.path());
+        backend.loadPlaylist();
+        backend.addMediaUrl(media.url());
+        backend.render();
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.rendering() && QFileInfo::exists(dir.filePath("loop.mp4")), 60000);
+        const QByteArray goodLoop = [&] {
+            QFile file(dir.filePath("loop.mp4"));
+            return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+        }();
+        QVERIFY(!goodLoop.isEmpty());
+        auto loopUnchanged = [&] {
+            QFile file(dir.filePath("loop.mp4"));
+            return file.open(QIODevice::ReadOnly) && file.readAll() == goodLoop;
+        };
+        auto expectKeptLoopAndItemReported = [&] {
+            QTRY_VERIFY_WITH_TIMEOUT(!backend.rendering(), 15000);
+            QVERIFY(loopUnchanged());
+            QVERIFY2(backend.statusText().contains(media.url()), qPrintable(backend.statusText()));
+        };
+
+        // The server fails: the render stops at the item, the loop on disk stays.
+        media.status = 500;
+        media.etag = "\"v2\"";
+        backend.render();
+        expectKeptLoopAndItemReported();
+
+        // Over the size limit: the download is aborted, not stored or rendered.
+        media.status = 200;
+        backend.setRemoteMaxBytes(png.size() - 1);
+        backend.render();
+        expectKeptLoopAndItemReported();
+        backend.setRemoteMaxBytes(Backend::kRemoteMaxBytes);
+
+        // Slower than the timeout: the item fails instead of stalling the render.
+        media.delayMs = 5000;
+        backend.setRemoteTimeoutMs(300);
+        backend.render();
+        expectKeptLoopAndItemReported();
+        media.delayMs = 0;
+        backend.setRemoteTimeoutMs(Backend::kRemoteTimeoutMs);
     }
 
     void watchPlanMapsFilesToItems() {

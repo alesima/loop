@@ -63,7 +63,7 @@ ApplicationWindow {
     }
     // Single-key shortcuts give way while a dialog with a text field is
     // open, or typing in its fields would fire them.
-    readonly property bool typing: slideDialog.opened || profileDialog.opened || clockDialog.opened
+    readonly property bool typing: slideDialog.opened || profileDialog.opened || clockDialog.opened || urlDialog.opened
 
     onActiveChanged: backend.setMonitoring(active)
 
@@ -75,6 +75,7 @@ ApplicationWindow {
         onActivated: (backend.signageActive || backend.waitingForSchedule) ? backend.stopSignage() : backend.startSignage()
     }
     Shortcut { sequence: "Ctrl+O"; onActivated: backend.addMedia() }
+    Shortcut { sequence: "Ctrl+U"; enabled: !win.typing; onActivated: urlDialog.open() }
     Shortcut {
         sequence: "Ctrl+T"
         enabled: !win.typing
@@ -220,6 +221,26 @@ ApplicationWindow {
                     Material.roundedScale: theme.radius
                     focusPolicy: Qt.NoFocus
                     onToggled: backend.kenBurns = checked
+                }
+                Item { Layout.fillWidth: true }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 12
+
+                Label {
+                    Layout.preferredWidth: 110
+                    text: qsTr("Layout")
+                    font.bold: true
+                }
+                ComboBox {
+                    objectName: "splitLayoutCombo"
+                    model: [qsTr("Full"), qsTr("Split")]
+                    currentIndex: backend.splitLayout ? 1 : 0
+                    Material.roundedScale: theme.radius
+                    focusPolicy: Qt.NoFocus
+                    onActivated: index => backend.splitLayout = index === 1
                 }
                 Item { Layout.fillWidth: true }
             }
@@ -449,6 +470,15 @@ ApplicationWindow {
                             color: theme.colors.muted || theme.foreground
                         }
                         CheckBox {
+                            objectName: "itemSideCheck"
+                            visible: modelData.kind === "text" || modelData.kind === "clock"
+                            text: qsTr("Side")
+                            checked: modelData.zone === "side"
+                            Material.roundedScale: theme.radius
+                            focusPolicy: Qt.NoFocus
+                            onToggled: backend.setItemSide(index, checked)
+                        }
+                        CheckBox {
                             objectName: "itemKenBurnsCheck"
                             visible: modelData.kind === "image"
                             text: qsTr("Ken Burns")
@@ -542,6 +572,13 @@ ApplicationWindow {
                     Material.roundedScale: theme.radius
                     focusPolicy: Qt.NoFocus
                     onClicked: backend.addMedia()
+                }
+                Button {
+                    objectName: "addUrlButton"
+                    text: qsTr("Add URL")
+                    Material.roundedScale: theme.radius
+                    focusPolicy: Qt.NoFocus
+                    onClicked: urlDialog.open()
                 }
                 Button {
                     objectName: "addTextButton"
@@ -977,6 +1014,42 @@ ApplicationWindow {
     }
 
     Dialog {
+        id: urlDialog
+        objectName: "urlDialog"
+        anchors.centerIn: Overlay.overlay
+        modal: true
+        focus: true
+        title: qsTr("Add media by URL")
+        Material.roundedScale: theme.radius
+        background: Rectangle {
+            color: theme.background
+            border.color: theme.colors.selection
+            radius: theme.radius
+        }
+        standardButtons: Dialog.Ok | Dialog.Cancel
+        onOpened: {
+            urlField.text = "";
+            urlField.forceActiveFocus();
+        }
+        onAccepted: backend.addMediaUrl(urlField.text)
+
+        ColumnLayout {
+            implicitWidth: 420
+            spacing: 12
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            TextField {
+                id: urlField
+                objectName: "urlField"
+                Layout.fillWidth: true
+                placeholderText: qsTr("Media URL")
+                Material.roundedScale: theme.radius
+            }
+        }
+    }
+
+    Dialog {
         id: clockDialog
         objectName: "clockDialog"
         // -1 adds a slide, an item index edits that slide in place.
@@ -1182,6 +1255,7 @@ ApplicationWindow {
                 model: [
                     { keys: "Space", action: qsTr("Start or stop signage") },
                     { keys: "Ctrl+O", action: qsTr("Add media") },
+                    { keys: "Ctrl+U", action: qsTr("Add media by URL") },
                     { keys: "Ctrl+T", action: qsTr("Add a text slide") },
                     { keys: "Ctrl+Shift+T", action: qsTr("Add clock slide") },
                     { keys: "Delete", action: qsTr("Remove the selected item") },

@@ -41,6 +41,7 @@ class Backend : public QObject {
     Q_PROPERTY(int resolutionHeight READ resolutionHeight WRITE setResolutionHeight NOTIFY resolutionChanged)
     Q_PROPERTY(double fadeSeconds READ fadeSeconds WRITE setFadeSeconds NOTIFY settingsChanged)
     Q_PROPERTY(bool kenBurns READ kenBurns WRITE setKenBurns NOTIFY settingsChanged)
+    Q_PROPERTY(bool splitLayout READ splitLayout WRITE setSplitLayout NOTIFY settingsChanged)
     Q_PROPERTY(QString statusText READ statusText NOTIFY statusChanged)
     Q_PROPERTY(QString watchFolder READ watchFolder NOTIFY watchFolderChanged)
     Q_PROPERTY(bool watchFolderEnabled READ watchFolderEnabled WRITE setWatchFolderEnabled NOTIFY watchFolderChanged)
@@ -95,6 +96,8 @@ public:
     void setFadeSeconds(double seconds);
     bool kenBurns() const;
     void setKenBurns(bool enabled);
+    bool splitLayout() const;
+    void setSplitLayout(bool enabled);
     QString statusText() const { return m_statusText; }
     QString watchFolder() const;
     bool watchFolderEnabled() const;
@@ -160,6 +163,9 @@ public:
         const std::function<void(bool, const QString &, const QString &, const QString &, const QString &)> &done);
 
     Q_INVOKABLE void addMedia();
+    // A playlist item by http(s) URL: downloaded into the remote cache at
+    // render time, then treated as the local file it landed as.
+    Q_INVOKABLE void addMediaUrl(const QString &url);
     // A slide added without a style inherits the last style used in this
     // profile (the defaults before the first styled slide); the styled
     // overloads are what the dialogs call, so what the user picked there
@@ -195,6 +201,9 @@ public:
     Q_INVOKABLE void moveItem(int index, int delta);
     Q_INVOKABLE void setItemDuration(int index, int seconds);
     Q_INVOKABLE void setItemKenBurns(int index, bool enabled);
+    // Text and clock slides only: zone "side" puts the slide in the split
+    // layout's lateral strip instead of the main sequence.
+    Q_INVOKABLE void setItemSide(int index, bool side);
     Q_INVOKABLE void setItemKenBurnsDirection(int index, const QString &direction);
     Q_INVOKABLE void cycleItemKenBurnsDirection(int index);
     Q_INVOKABLE void scan();
@@ -254,8 +263,27 @@ public:
     Q_INVOKABLE void setTvMuted(int index, bool muted);
     Q_INVOKABLE void refreshTvVolume(int index);
 
+    // Bounds on a render-time remote download: a slow or huge URL fails its
+    // item instead of stalling the render or filling the disk.
+    static constexpr qint64 kRemoteMaxBytes = 200LL * 1024 * 1024;
+    static constexpr int kRemoteTimeoutMs = 15000;
+    // Shrink the bounds above; exists so tests can use a tiny limit.
+    void setRemoteMaxBytes(qint64 maxBytes);
+    void setRemoteTimeoutMs(int timeoutMs);
+
     // Pure helpers, tested without any device or running ffmpeg.
     static QString kindForPath(const QString &path);
+    static QString kindForUrl(const QUrl &url);
+    // An http(s) URL naming a supported image or video by its path suffix.
+    static bool isRemoteUrl(const QString &url);
+    // The cache key of a URL: a hash of the whole URL, query included, so
+    // two links to one file with different tokens cache side by side.
+    static QString remoteCacheKey(const QString &url);
+    // Whether a cached file still matches what the server advertises: an
+    // ETag present on both sides must match, and a size the server sends
+    // must match the cached file's. No signal at all is never fresh.
+    static bool remoteCacheFresh(const QString &cachedEtag, qint64 cachedSize, const QString &remoteEtag,
+                                 qint64 remoteSize);
     // The stable ids, loop file names, and server routes of the profiles:
     // the migrated single playlist keeps the id "default", its file name
     // loop.mp4, and its route /loop.mp4, so nothing that pointed at the
@@ -293,6 +321,20 @@ public:
     static QStringList textSegmentArgs(const QString &out, const QString &titleFile, const QString &bodyFile,
                                        const QString &boldFont, const QString &regularFont, int duration, int w,
                                        int h);
+    // Split geometry and pairing, tested through the filter graphs below:
+    // main takes the left two thirds (even widths, for yuv420p), side the
+    // rest; the k-th main pairs with the k-th side, the last side stays
+    // once they run out, and -1 means no side item at all.
+    static int splitMainWidth(int w);
+    static int splitSideWidth(int w);
+    static int splitSideItemIndex(int mainIndex, int sideCount);
+    // The side strip with no slide in it: the text slides' own dark
+    // background, so the split frame still reads as framed.
+    static QStringList sideBlankSegmentArgs(const QString &out, int duration, int w, int h);
+    // One composite segment (hstack, main's audio), trimmed to the main
+    // item's duration so the strip lasts exactly as long as its item.
+    static QStringList splitCompositeArgs(const QString &mainSegment, const QString &sideSegment,
+                                          const QString &out, double duration, int mainWidth, int sideWidth, int h);
     static QStringList textSegmentArgs(const QString &out, const QString &titleFile, const QString &bodyFile,
                                        const QString &boldFont, const QString &regularFont, int duration, int w,
                                        int h, const QString &slideBackground, const QString &slideTextColor,
@@ -383,7 +425,8 @@ signals:
 private:
     struct Item {
         QString kind; // image, video, text, clock
-        QString path; // empty for text and clock
+        QString path; // empty for text and clock; the cache file for a remote item
+        QString remoteUrl; // http(s) source of a remote item; empty for local ones
         QString title;
         QString text;
         QString timeFormat; // clock only: Qt format for the big line
@@ -394,6 +437,7 @@ private:
         bool hasAudio = false;
         bool kenBurns = true; // images only: this photo drifts when the playlist allows it
         QString kenBurnsDirection = "in"; // in, out, left, or right
+        QString zone = "main"; // main, or side (text/clock in the split layout's strip)
         bool fromWatch = false; // the watch folder owns this item: its removal leaves the playlist
         // How a text or clock slide is drawn. The defaults are the one look
         // every slide had before styles existed: dark ground, white words,
@@ -413,6 +457,7 @@ private:
         QVector<Item> items;
         double fadeSeconds = 1.0; // playlist transition; 0 = hard cut, the old concat path
         bool kenBurns = true;
+        bool splitLayout = false; // false = full frame, the original render; true = main + side strip
         QString watchFolder;
         bool watchFolderEnabled = false;
         QString backgroundTrack; // audio file mixed over the loop; empty = none
@@ -503,6 +548,21 @@ private:
     void soapCall(const QString &controlUrl, const QString &action, const QString &inner, ReplyCallback callback,
                   const QString &service = QStringLiteral("AVTransport:1"));
     void httpGet(const QUrl &url, ReplyCallback callback);
+    QString remoteCacheDir() const;
+    QString remoteCachePath(const QString &url) const;
+    bool appendRemoteItem(const QUrl &url);
+    // Downloads every remote URL queued for the pending render, one at a
+    // time; a failure aborts the render through failRemoteRender.
+    void resolveRemoteItems();
+    void failRemoteRender(const QString &url);
+    void ensureRemoteCached(const QString &url, const std::function<void(bool)> &done);
+    void downloadRemote(const QString &url, const QString &path, const QString &etag,
+                        const std::function<void(bool)> &done);
+    struct RemoteMeta {
+        QString etag;
+    };
+    static RemoteMeta readRemoteMeta(const QString &cachePath);
+    static void writeRemoteMeta(const QString &cachePath, const RemoteMeta &meta);
     void probeMime(const QUrl &url, const std::function<void(const QString &, const QString &)> &done);
     void finishScan();
     void probeHosts();
@@ -519,7 +579,7 @@ private:
     void startCasting(const QStringList &profileIds);
     void startRender();
     void runNextJob();
-    void finishRender(bool ok);
+    void finishRender(bool ok, int errorCode = -11, const QString &errorArg = {});
     void loadSettings();
     void saveSettings();
     bool reloadSettingsIfChanged();
@@ -530,6 +590,10 @@ private:
     void stopPlayback(bool forgetPosition = false);
     void sendStopToActive(const QVector<ActiveTv> &active);
     bool isDynamicItem(const Item &item) const;
+    bool isSideItem(const Item &item) const;
+    QStringList segmentArgsForItem(const Profile *profile, const Item &item, const QString &out, int textDuration,
+                                   int w, int h, const QString &textStem, const QDateTime &when,
+                                   const QLocale &locale);
     QString effectiveTimeFormat(const Item &item) const;
     QString effectiveDateFormat(const Item &item) const;
     QStringList dynamicItemLines(const Item &item, const QDateTime &when, const QLocale &locale) const;
@@ -614,6 +678,9 @@ private:
     bool m_signageAfterRender = false;
     QStringList m_renderQueue; // profile ids still waiting for their render
     QString m_renderProfileId; // the profile the running jobs belong to
+    QStringList m_remoteQueue; // remote URLs still to resolve before that render
+    qint64 m_remoteMaxBytes = kRemoteMaxBytes;
+    int m_remoteTimeoutMs = kRemoteTimeoutMs;
 
     bool m_signage = false;
     // One saved position per profile: an offset into that profile's

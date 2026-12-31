@@ -2,6 +2,7 @@
 
 #include <QColor>
 #include <QDateTime>
+#include <QCryptographicHash>
 #include <algorithm>
 #include <cmath>
 #include <memory>
@@ -70,6 +71,15 @@ bool suffixIn(const QString &path, const QStringList &suffixes) {
 // the direction a saved playlist gets when the key is missing or mistyped.
 QString normalizedKenBurnsDirection(const QString &direction) {
     return direction == "out" || direction == "left" || direction == "right" ? direction : "in";
+}
+
+// Only a text or clock slide can leave the main sequence for the split
+// layout's side strip; anything else named there stays main, so a playlist
+// hand-edited into nonsense still renders its media full frame.
+QString normalizedItemZone(const QString &kind, const QString &zone) {
+    if (zone != "side")
+        return QStringLiteral("main");
+    return kind == "text" || kind == "clock" ? QStringLiteral("side") : QStringLiteral("main");
 }
 
 QString secondsText(double seconds) {
@@ -285,6 +295,10 @@ void Backend::refreshStatus() {
             text = tr("None of those files is a supported image or video.");
         else if (m_errorCode == -11)
             text = tr("Rendering failed. Check the files can be read by ffmpeg.");
+        else if (m_errorCode == -12)
+            text = tr("Could not download a playlist item: %1").arg(m_errorArg);
+        else if (m_errorCode == -13)
+            text = tr("That URL is not a supported image or video.");
         else
             text = tr("Something went wrong. Check that the TV is on and on the same network.");
         break;
@@ -371,6 +385,22 @@ void Backend::setKenBurns(bool enabled) {
     if (!current || enabled == current->kenBurns)
         return;
     current->kenBurns = enabled;
+    current->dirty = true;
+    emit settingsChanged();
+    savePlaylist();
+    refreshPreview();
+}
+
+bool Backend::splitLayout() const {
+    const Profile *current = currentProfile();
+    return current ? current->splitLayout : false;
+}
+
+void Backend::setSplitLayout(bool enabled) {
+    Profile *current = currentProfile();
+    if (!current || enabled == current->splitLayout)
+        return;
+    current->splitLayout = enabled;
     current->dirty = true;
     emit settingsChanged();
     savePlaylist();
@@ -1048,6 +1078,7 @@ QJsonObject Backend::profileToJson(const Profile &profile) const {
     for (const Item &item : profile.items) {
         array.append(QJsonObject{{"kind", item.kind},
                                  {"path", item.path},
+                                 {"url", item.remoteUrl},
                                  {"title", item.title},
                                  {"text", item.text},
                                  {"timeFormat", item.timeFormat},
@@ -1056,6 +1087,7 @@ QJsonObject Backend::profileToJson(const Profile &profile) const {
                                  {"duration", item.duration},
                                  {"kenBurns", item.kenBurns},
                                  {"kenBurnsDirection", item.kenBurnsDirection},
+                                 {"zone", item.zone},
                                  {"watch", item.fromWatch},
                                  {"slideBackground", item.slideBackground},
                                  {"slideTextColor", item.slideTextColor},
@@ -1067,6 +1099,7 @@ QJsonObject Backend::profileToJson(const Profile &profile) const {
                        {"items", array},
                        {"fadeSeconds", profile.fadeSeconds},
                        {"kenBurns", profile.kenBurns},
+                       {"layout", profile.splitLayout ? QStringLiteral("split") : QStringLiteral("full")},
                        {"watchFolder", profile.watchFolder},
                        {"watchFolderEnabled", profile.watchFolderEnabled},
                        {"backgroundTrack", profile.backgroundTrack},
@@ -1082,11 +1115,22 @@ Backend::Profile Backend::profileFromJson(const QJsonObject &object) const {
     // one-second fade and photo motion simply become the defaults.
     profile.fadeSeconds = qBound(0.0, object.value("fadeSeconds").toDouble(1.0), 5.0);
     profile.kenBurns = object.value("kenBurns").toBool(true);
+    // Playlists saved before layouts existed have no key and keep the
+    // full-frame render they were saved with.
+    profile.splitLayout = object.value("layout").toString() == QStringLiteral("split");
     for (const QJsonValue &value : object.value("items").toArray()) {
         const QJsonObject itemObject = value.toObject();
         Item item;
         item.kind = itemObject.value("kind").toString();
         item.path = itemObject.value("path").toString();
+        // A remote item keeps its URL, not its cache path: the cache
+        // file is re-derived from the URL, so a moved data directory or
+        // a cleaned cache re-downloads instead of losing the item.
+        item.remoteUrl = itemObject.value("url").toString().trimmed();
+        if (!item.remoteUrl.isEmpty() && isRemoteUrl(item.remoteUrl))
+            item.path = remoteCachePath(item.remoteUrl);
+        else
+            item.remoteUrl.clear();
         item.title = itemObject.value("title").toString();
         item.text = itemObject.value("text").toString();
         item.timeFormat = itemObject.value("timeFormat").toString();
@@ -1095,6 +1139,7 @@ Backend::Profile Backend::profileFromJson(const QJsonObject &object) const {
         item.duration = itemObject.value("duration").toInt(8);
         item.kenBurns = itemObject.value("kenBurns").toBool(true);
         item.kenBurnsDirection = normalizedKenBurnsDirection(itemObject.value("kenBurnsDirection").toString());
+        item.zone = normalizedItemZone(item.kind, itemObject.value("zone").toString());
         item.fromWatch = itemObject.value("watch").toBool();
         // A slide saved before styles existed has none of these keys
         // and keeps the one look they all had.
@@ -1172,6 +1217,7 @@ bool Backend::importPackage(const QString &zipPath, const QString &destDir, bool
         m_watchApplied.clear();
         current->fadeSeconds = imported.fadeSeconds;
         current->kenBurns = imported.kenBurns;
+        current->splitLayout = imported.splitLayout;
         current->backgroundTrack = imported.backgroundTrack;
         current->lastSlideBackground = imported.lastSlideBackground;
         current->lastSlideTextColor = imported.lastSlideTextColor;
@@ -1461,6 +1507,8 @@ void Backend::rebuildItemsCache() {
         } else if (item.kind == "text") {
             if (title.isEmpty())
                 title = item.text.split('\n').value(0);
+        } else if (title.isEmpty() && !item.remoteUrl.isEmpty()) {
+            title = QFileInfo(QUrl(item.remoteUrl).path()).fileName();
         } else if (title.isEmpty()) {
             title = QFileInfo(item.path).fileName();
         }
@@ -1474,18 +1522,21 @@ void Backend::rebuildItemsCache() {
                                  {"rawTitle", item.title},
                                  {"rawText", item.text},
                                  {"path", item.path},
+                                 {"url", item.remoteUrl},
+                                 {"remote", !item.remoteUrl.isEmpty()},
                                  {"timeFormat", item.timeFormat},
                                  {"dateFormat", item.dateFormat},
                                  {"refresh", item.refreshSec},
                                  {"duration", item.duration},
                                  {"kenBurns", item.kenBurns},
                                  {"kenBurnsDirection", item.kenBurnsDirection},
+                                 {"zone", item.zone},
                                  {"watch", item.fromWatch},
                                  {"slideBackground", item.slideBackground},
                                  {"slideTextColor", item.slideTextColor},
                                  {"slideScale", item.slideScale},
                                  {"slideLayout", item.slideLayout},
-                                 {"missing", item.kind != "text" && item.kind != "clock"
+                                 {"missing", item.kind != "text" && item.kind != "clock" && item.remoteUrl.isEmpty()
                                                && !QFileInfo::exists(item.path)}});
     }
     m_itemsCache = cache;
@@ -1524,6 +1575,47 @@ QString Backend::kindForPath(const QString &path) {
     if (suffixIn(path, {"mp4", "mkv", "mov", "avi", "webm", "m4v", "mpg", "mpeg"}))
         return "video";
     return {};
+}
+
+QString Backend::kindForUrl(const QUrl &url) {
+    // QUrl::path() drops the query, so a signed link still names its suffix.
+    return kindForPath(url.path());
+}
+
+bool Backend::isRemoteUrl(const QString &urlText) {
+    const QUrl url(urlText.trimmed());
+    if (url.scheme() != "http" && url.scheme() != "https")
+        return false;
+    if (url.host().isEmpty())
+        return false;
+    return !kindForUrl(url).isEmpty();
+}
+
+QString Backend::remoteCacheKey(const QString &url) {
+    return QString(QCryptographicHash::hash(url.toUtf8(), QCryptographicHash::Sha256).toHex());
+}
+
+bool Backend::remoteCacheFresh(const QString &cachedEtag, qint64 cachedSize, const QString &remoteEtag,
+                               qint64 remoteSize) {
+    if (cachedSize < 0)
+        return false;
+    if (!cachedEtag.isEmpty() && !remoteEtag.isEmpty() && cachedEtag != remoteEtag)
+        return false;
+    if (remoteSize >= 0)
+        return remoteSize == cachedSize;
+    return !remoteEtag.isEmpty() && remoteEtag == cachedEtag;
+}
+
+void Backend::setRemoteMaxBytes(qint64 maxBytes) {
+    if (maxBytes <= 0)
+        return;
+    m_remoteMaxBytes = maxBytes;
+}
+
+void Backend::setRemoteTimeoutMs(int timeoutMs) {
+    if (timeoutMs <= 0)
+        return;
+    m_remoteTimeoutMs = timeoutMs;
 }
 
 bool Backend::isAudioPath(const QString &path) {
@@ -1580,6 +1672,12 @@ void Backend::addMedia() {
 void Backend::addMediaUrls(const QList<QUrl> &urls) {
     int added = 0;
     for (const QUrl &url : urls) {
+        // A picker can hand back web links as well as files; both are items.
+        if (url.scheme() == "http" || url.scheme() == "https") {
+            if (appendRemoteItem(url))
+                ++added;
+            continue;
+        }
         const QString path = url.toLocalFile();
         const QString kind = kindForPath(path);
         if (kind.isEmpty() || !QFileInfo::exists(path))
@@ -1594,6 +1692,32 @@ void Backend::addMediaUrls(const QList<QUrl> &urls) {
     if (added == 0) {
         if (!urls.isEmpty())
             setState(State::Error, -10);
+        return;
+    }
+    markCurrentDirty();
+    rebuildItemsCache();
+    savePlaylist();
+    if (m_state == State::Error || m_state == State::Idle)
+        setState(State::Idle);
+}
+
+bool Backend::appendRemoteItem(const QUrl &url) {
+    if (!isRemoteUrl(url.toString()))
+        return false;
+    Item item;
+    item.kind = kindForUrl(url);
+    item.remoteUrl = url.toString();
+    // The path is the cache file the render will fill in; nothing is
+    // downloaded until then.
+    item.path = remoteCachePath(item.remoteUrl);
+    item.duration = item.kind == "image" ? 8 : 0;
+    currentItems().append(item);
+    return true;
+}
+
+void Backend::addMediaUrl(const QString &urlText) {
+    if (!appendRemoteItem(QUrl(urlText.trimmed()))) {
+        setState(State::Error, -13);
         return;
     }
     markCurrentDirty();
@@ -1765,6 +1889,19 @@ void Backend::setItemKenBurns(int index, bool enabled) {
     if (item.kenBurns == enabled)
         return;
     item.kenBurns = enabled;
+    markCurrentDirty();
+    rebuildItemsCache();
+    savePlaylist();
+}
+
+void Backend::setItemSide(int index, bool side) {
+    if (index < 0 || index >= currentItems().size())
+        return;
+    Item &item = currentItems()[index];
+    const QString zone = normalizedItemZone(item.kind, side ? QStringLiteral("side") : QStringLiteral("main"));
+    if (item.zone == zone)
+        return;
+    item.zone = zone;
     markCurrentDirty();
     rebuildItemsCache();
     savePlaylist();
@@ -2686,6 +2823,52 @@ QStringList Backend::textSegmentArgs(const QString &out, const QString &titleFil
             "-c:a", "aac", "-b:a", "128k", out};
 }
 
+int Backend::splitMainWidth(int w) {
+    if (w < 2)
+        return 0;
+    const int main = (w * 2 / 3) & ~1;
+    return main >= 2 ? main : 0;
+}
+
+int Backend::splitSideWidth(int w) {
+    const int main = splitMainWidth(w);
+    return main > 0 ? w - main : 0;
+}
+
+int Backend::splitSideItemIndex(int mainIndex, int sideCount) {
+    if (mainIndex < 0 || sideCount <= 0)
+        return -1;
+    return qMin(mainIndex, sideCount - 1);
+}
+
+QStringList Backend::sideBlankSegmentArgs(const QString &out, int duration, int w, int h) {
+    if (out.isEmpty() || duration <= 0 || w <= 0 || h <= 0)
+        return {};
+    // The text slides' dark background at strip size, same silent track as every segment.
+    return {"-y", "-f", "lavfi", "-i",
+            "color=c=0x14171d:s=" + QString::number(w) + 'x' + QString::number(h) + ":r=30",
+            "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
+            "-t", QString::number(duration), "-filter_complex", "[0:v]format=yuv420p[v];[1:a]aresample=48000[a]",
+            "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-profile:v", "main", "-level", "4.1", "-preset",
+            "veryfast", "-crf", "20", "-c:a", "aac", "-b:a", "128k", out};
+}
+
+QStringList Backend::splitCompositeArgs(const QString &mainSegment, const QString &sideSegment, const QString &out,
+                                        double duration, int mainWidth, int sideWidth, int h) {
+    if (mainSegment.isEmpty() || sideSegment.isEmpty() || out.isEmpty() || duration <= 0 || mainWidth < 2
+        || sideWidth < 2 || h <= 0)
+        return {};
+    // Both halves to 30 fps yuv420p for hstack, output trimmed to the main
+    // item's duration (the side was generated a touch longer, in whole
+    // seconds); the sound stays the main's.
+    const QString filter = "[0:v]fps=30,format=yuv420p[left];[1:v]fps=30,format=yuv420p[right];"
+                           "[left][right]hstack=inputs=2,format=yuv420p[v];"
+                           "[0:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a]";
+    return {"-y", "-i", mainSegment, "-i", sideSegment, "-filter_complex", filter, "-map", "[v]", "-map", "[a]",
+            "-t",        secondsText(duration), "-c:v", "libx264", "-profile:v", "main", "-level", "4.1",
+            "-preset",   "veryfast", "-crf", "20", "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2", out};
+}
+
 QStringList Backend::rotationArgs(const QString &loopPath, const QString &outPath, double offsetSec) {
     // The rotated loop starts where the last session stopped: everything
     // from the offset to the end, then the head of the loop again. TVs that
@@ -2737,6 +2920,36 @@ QString Backend::concatListText(const QStringList &segments) {
 }
 
 // --- clock refresh ------------------------------------------------------------
+
+bool Backend::isSideItem(const Item &item) const {
+    return item.zone == "side" && (item.kind == "text" || item.kind == "clock");
+}
+
+QStringList Backend::segmentArgsForItem(const Profile *profile, const Item &item, const QString &out,
+                                        int textDuration, int w, int h, const QString &textStem,
+                                        const QDateTime &when, const QLocale &locale) {
+    if (item.kind == "image")
+        return imageSegmentArgs(item.path, out, item.duration, w, h, profile->kenBurns && item.kenBurns,
+                                item.kenBurnsDirection);
+    if (item.kind == "video")
+        return videoSegmentArgs(item.path, out, item.duration, w, h, item.hasAudio);
+    // Text and clock alike: the lines are formatted at `when` into the
+    // stem's files, and textDuration is how long they are drawn — the
+    // item's own seconds full frame, the paired main's in the side strip.
+    const QString titleFile = cacheDir() + '/' + textStem + "-title.txt";
+    const QString bodyFile = cacheDir() + '/' + textStem + "-body.txt";
+    const QStringList lines = dynamicItemLines(item, when, locale);
+    auto writeTextFile = [](const QString &path, const QString &content) {
+        QFile handle(path);
+        if (handle.open(QIODevice::WriteOnly))
+            handle.write(content.toUtf8());
+    };
+    writeTextFile(titleFile, lines.value(0));
+    writeTextFile(bodyFile, lines.value(1));
+    return textSegmentArgs(out, titleFile, bodyFile, fontFile(true), fontFile(false), textDuration, w, h,
+                           item.slideBackground, item.slideTextColor, item.slideScale, item.slideLayout,
+                           lines.value(1).count('\n') + 1);
+}
 
 bool Backend::isDynamicItem(const Item &item) const {
     return item.kind == "clock"
@@ -3051,6 +3264,168 @@ void Backend::httpGet(const QUrl &url, ReplyCallback callback) {
     });
 }
 
+QString Backend::remoteCacheDir() const {
+    // Beside the render cache, not in it: a render clears seg-*.mp4 there,
+    // and a downloaded photo must survive the render that uses it.
+    return appDir() + "/remote-cache";
+}
+
+QString Backend::remoteCachePath(const QString &url) const {
+    const QString suffix = QFileInfo(QUrl(url).path()).suffix().toLower();
+    return remoteCacheDir() + '/' + remoteCacheKey(url) + (suffix.isEmpty() ? QString() : '.' + suffix);
+}
+
+Backend::RemoteMeta Backend::readRemoteMeta(const QString &cachePath) {
+    RemoteMeta meta;
+    QFile file(cachePath + ".json");
+    if (!file.open(QIODevice::ReadOnly))
+        return meta;
+    const QJsonObject object = QJsonDocument::fromJson(file.readAll()).object();
+    meta.etag = object.value("etag").toString();
+    return meta;
+}
+
+void Backend::writeRemoteMeta(const QString &cachePath, const RemoteMeta &meta) {
+    QSaveFile file(cachePath + ".json");
+    if (!file.open(QIODevice::WriteOnly))
+        return;
+    file.write(QJsonDocument(QJsonObject{{"etag", meta.etag}}).toJson());
+    file.commit();
+}
+
+void Backend::ensureRemoteCached(const QString &url, const std::function<void(bool)> &done) {
+    if (!isRemoteUrl(url)) {
+        done(false);
+        return;
+    }
+    QDir().mkpath(remoteCacheDir());
+    const QString path = remoteCachePath(url);
+    if (!QFileInfo::exists(path)) {
+        downloadRemote(url, path, {}, done);
+        return;
+    }
+    const RemoteMeta meta = readRemoteMeta(path);
+    const qint64 cachedSize = QFileInfo(path).size();
+    if (cachedSize <= 0 || cachedSize > m_remoteMaxBytes) {
+        downloadRemote(url, path, meta.etag, done);
+        return;
+    }
+    // Revalidate before touching the body: a HEAD whose ETag and size still
+    // match the cache means the file on disk is the file the URL serves.
+    QNetworkRequest request{QUrl(url)};
+    request.setHeader(QNetworkRequest::UserAgentHeader, "Loop/0.1.0");
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+    request.setTransferTimeout(m_remoteTimeoutMs);
+    if (!meta.etag.isEmpty())
+        request.setRawHeader("If-None-Match", meta.etag.toUtf8());
+    QNetworkReply *reply = m_net->head(request);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, url, path, meta, cachedSize, done] {
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const QString etag = QString::fromUtf8(reply->rawHeader("ETag"));
+        bool numeric = false;
+        const qint64 remoteSize = reply->header(QNetworkRequest::ContentLengthHeader).toLongLong(&numeric);
+        const bool transportOk = reply->error() == QNetworkReply::NoError;
+        reply->deleteLater();
+        if (transportOk && status == 304) {
+            done(true);
+            return;
+        }
+        if (transportOk && status == 200
+            && remoteCacheFresh(meta.etag, cachedSize, etag, numeric ? remoteSize : -1)) {
+            done(true);
+            return;
+        }
+        // Changed or unadvertised: download. A server refusing HEAD (405,
+        // 501) gets the same conditional download instead of a failure; a
+        // real error such as 404 or 500 fails the item.
+        if ((transportOk && status == 200) || status == 405 || status == 501) {
+            downloadRemote(url, path, meta.etag, done);
+            return;
+        }
+        done(false);
+    });
+}
+
+void Backend::downloadRemote(const QString &url, const QString &path, const QString &etag,
+                             const std::function<void(bool)> &done) {
+    QNetworkRequest request{QUrl(url)};
+    request.setHeader(QNetworkRequest::UserAgentHeader, "Loop/0.1.0");
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+    request.setTransferTimeout(m_remoteTimeoutMs);
+    if (!etag.isEmpty())
+        request.setRawHeader("If-None-Match", etag.toUtf8());
+    const QString tmp = path + ".tmp";
+    auto file = std::make_shared<QFile>(tmp);
+    if (!file->open(QIODevice::WriteOnly)) {
+        done(false);
+        return;
+    }
+    auto total = std::make_shared<qint64>(0);
+    QNetworkReply *reply = m_net->get(request);
+    connect(reply, &QNetworkReply::readyRead, this, [this, reply, file, total] {
+        while (reply->bytesAvailable() > 0) {
+            const QByteArray chunk = reply->read(qMin<qint64>(reply->bytesAvailable(), 64 * 1024));
+            *total += chunk.size();
+            if (*total > m_remoteMaxBytes) {
+                reply->abort();
+                return;
+            }
+            file->write(chunk);
+        }
+    });
+    connect(reply, &QNetworkReply::finished, this, [this, reply, file, tmp, path, done] {
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const QString newEtag = QString::fromUtf8(reply->rawHeader("ETag"));
+        const bool ok = reply->error() == QNetworkReply::NoError && status == 200;
+        const bool notModified = reply->error() == QNetworkReply::NoError && status == 304;
+        reply->deleteLater();
+        file->close();
+        if (notModified && QFileInfo::exists(path)) {
+            QFile::remove(tmp);
+            done(true);
+            return;
+        }
+        if (!ok || QFileInfo(tmp).size() > m_remoteMaxBytes) {
+            // The old cache file, if any, is untouched: a failed download
+            // never replaces a good copy with a partial one.
+            QFile::remove(tmp);
+            done(false);
+            return;
+        }
+        QFile::remove(path);
+        if (!QFile::rename(tmp, path)) {
+            QFile::remove(tmp);
+            done(false);
+            return;
+        }
+        writeRemoteMeta(path, RemoteMeta{newEtag});
+        done(true);
+    });
+}
+
+void Backend::resolveRemoteItems() {
+    if (m_remoteQueue.isEmpty()) {
+        startNextProfileRender();
+        return;
+    }
+    const QString url = m_remoteQueue.takeFirst();
+    ensureRemoteCached(url, [this, url](bool ok) {
+        if (!ok) {
+            failRemoteRender(url);
+            return;
+        }
+        resolveRemoteItems();
+    });
+}
+
+void Backend::failRemoteRender(const QString &url) {
+    // The item failed before ffmpeg started, so finishing the render as
+    // failed is also what keeps the previous good loop in place.
+    m_remoteQueue.clear();
+    m_renderMode = RenderMode::Normal;
+    finishRender(false, -12, url);
+}
+
 void Backend::soapCall(const QString &controlUrl, const QString &action, const QString &inner,
                        ReplyCallback callback, const QString &service) {
     if (controlUrl.isEmpty()) {
@@ -3296,8 +3671,23 @@ bool Backend::queueRender(const QStringList &profileIds) {
             emit renderFinished(false);
             return false;
         }
+        // A split layout needs a main sequence to hang its strip on: a
+        // playlist of only side slides has nothing to accompany.
+        if (profile->splitLayout) {
+            bool hasMain = false;
+            for (const Item &item : profile->items)
+                hasMain = hasMain || !isSideItem(item);
+            if (!hasMain) {
+                setState(State::Error, -5);
+                emit renderFinished(false);
+                return false;
+            }
+        }
         for (const Item &item : profile->items) {
-            if (item.kind != "text" && item.kind != "clock" && !QFileInfo::exists(item.path)) {
+            // A remote item's cache file exists only after its download at
+            // render time, so only local files are checked here.
+            if (item.kind != "text" && item.kind != "clock" && item.remoteUrl.isEmpty()
+                && !QFileInfo::exists(item.path)) {
                 setState(State::Error, -8, QFileInfo(item.path).fileName());
                 emit renderFinished(false);
                 return false;
@@ -3326,7 +3716,25 @@ bool Backend::queueRender(const QStringList &profileIds) {
         return false;
     }
     m_renderQueue = ids;
-    startNextProfileRender();
+    QStringList remoteUrls;
+    for (const QString &id : ids) {
+        for (const Item &item : profileById(id)->items) {
+            if (!item.remoteUrl.isEmpty() && !remoteUrls.contains(item.remoteUrl))
+                remoteUrls.append(item.remoteUrl);
+        }
+    }
+    if (remoteUrls.isEmpty()) {
+        startNextProfileRender();
+        return true;
+    }
+    // Download first, render after: resolving here keeps m_rendering true
+    // from this call on, so signage and watch-folder callers that check it
+    // right after queueRender see the render as started.
+    m_remoteQueue = remoteUrls;
+    m_rendering = true;
+    emit renderingChanged();
+    setState(State::Rendering);
+    resolveRemoteItems();
     return true;
 }
 
@@ -3336,7 +3744,7 @@ void Backend::startNextProfileRender() {
     m_renderProfileId = m_renderQueue.takeFirst();
     Profile *profile = profileById(m_renderProfileId);
     QDir().mkpath(cacheDir());
-    for (const QFileInfo &old : QDir(cacheDir()).entryInfoList({"seg-*.mp4"}))
+    for (const QFileInfo &old : QDir(cacheDir()).entryInfoList({"seg-*.mp4", "split-*.mp4"}))
         QFile::remove(old.absoluteFilePath());
     m_renderMode = RenderMode::Normal;
     m_jobs.clear();
@@ -3377,53 +3785,73 @@ void Backend::buildSegments() {
     const QLocale locale;
     m_pendingClockSnapshot.clear();
     m_pendingClockRenderedAt = buildNow;
+    for (const Item &item : profile->items) {
+        if (isDynamicItem(item))
+            m_pendingClockSnapshot.append(dynamicItemLines(item, buildNow, locale).join('\n'));
+    }
+    // Split layout: mains keep the timeline at two thirds of the width,
+    // each composited with its paired side item into a full-frame segment,
+    // so the join below is the full-frame one. Side items never enter the
+    // timeline alone; with the layout off they are ordinary items, as before.
+    const bool split = profile->splitLayout;
+    const int mainW = split ? splitMainWidth(w) : w;
+    const int sideW = split ? splitSideWidth(w) : 0;
+    QList<int> sideIndexes;
+    for (int i = 0; i < profile->items.size(); ++i) {
+        if (split && isSideItem(profile->items.at(i)))
+            sideIndexes.append(i);
+    }
     bool reusedSegment = false;
     QStringList segments;
     QVector<double> durations;
+    int mainIndex = 0;
     for (int i = 0; i < profile->items.size(); ++i) {
         const Item &item = profile->items.at(i);
-        const QString segment = cacheDir() + QStringLiteral("/seg-%1.mp4").arg(i);
-        segments.append(segment);
+        if (split && isSideItem(item))
+            continue;
+        const QString segment = cacheDir() + (split ? QStringLiteral("/split-main-%1.mp4").arg(mainIndex)
+                                                    : QStringLiteral("/seg-%1.mp4").arg(i));
         const double effective = itemEffectiveDuration(item);
         m_plannedTotal += effective;
         const bool dynamic = isDynamicItem(item);
-        if (dynamic)
-            m_pendingClockSnapshot.append(dynamicItemLines(item, buildNow, locale).join('\n'));
         // A clock refresh re-encodes only what time changed; the other
         // segments from the last full render still match this playlist
         // (a manual render is what rebuilds them after an edit). The
         // resolution must still be theirs: the concat copy cannot mix
-        // sizes.
-        if (m_renderMode == RenderMode::ClockRefresh && !dynamic && m_segmentsHeight == h
+        // sizes. Split pairs never reuse: a pair rebuilds whole.
+        if (!split && m_renderMode == RenderMode::ClockRefresh && !dynamic && m_segmentsHeight == h
             && QFileInfo::exists(segment)) {
+            segments.append(segment);
             m_plannedDone += effective;
             durations.append(effective);
             reusedSegment = true;
             continue;
         }
-        QStringList args;
-        if (item.kind == "image") {
-            args = imageSegmentArgs(item.path, segment, item.duration, w, h,
-                                    profile->kenBurns && item.kenBurns, item.kenBurnsDirection);
-        } else if (item.kind == "video") {
-            args = videoSegmentArgs(item.path, segment, item.duration, w, h, item.hasAudio);
-        } else {
-            const QString titleFile = cacheDir() + QStringLiteral("/slide-%1-title.txt").arg(i);
-            const QString bodyFile = cacheDir() + QStringLiteral("/slide-%1-body.txt").arg(i);
-            const QStringList lines = dynamicItemLines(item, buildNow, locale);
-            auto writeTextFile = [](const QString &path, const QString &content) {
-                QFile handle(path);
-                if (handle.open(QIODevice::WriteOnly))
-                    handle.write(content.toUtf8());
-            };
-            writeTextFile(titleFile, lines.value(0));
-            writeTextFile(bodyFile, lines.value(1));
-            args = textSegmentArgs(segment, titleFile, bodyFile, fontFile(true), fontFile(false),
-                                   item.duration, w, h, item.slideBackground, item.slideTextColor,
-                                   item.slideScale, item.slideLayout, lines.value(1).count('\n') + 1);
-        }
+        const QString stem =
+            split ? QStringLiteral("split-%1-main").arg(mainIndex) : QStringLiteral("slide-%1").arg(i);
+        const QStringList args = segmentArgsForItem(profile, item, segment, item.duration, split ? mainW : w, h,
+                                                    stem, buildNow, locale);
         durations.append(effective);
         m_jobs.append(Job{args, i, effective});
+        if (!split) {
+            segments.append(segment);
+            continue;
+        }
+        // The strip for this pair, generated a touch longer than the main
+        // and trimmed to it by the composite, so it lasts exactly as long.
+        const int sidePos = splitSideItemIndex(mainIndex, sideIndexes.size());
+        const QString sideSegment = cacheDir() + QStringLiteral("/split-side-%1.mp4").arg(mainIndex);
+        const int sideDuration = qMax(1, static_cast<int>(std::ceil(effective)));
+        const QStringList sideArgs =
+            sidePos < 0
+                ? sideBlankSegmentArgs(sideSegment, sideDuration, sideW, h)
+                : segmentArgsForItem(profile, profile->items.at(sideIndexes.at(sidePos)), sideSegment, sideDuration,
+                                     sideW, h, QStringLiteral("split-%1-side").arg(mainIndex), buildNow, locale);
+        m_jobs.append(Job{sideArgs, -1, 0});
+        const QString composite = cacheDir() + QStringLiteral("/split-%1.mp4").arg(mainIndex);
+        segments.append(composite);
+        m_jobs.append(Job{splitCompositeArgs(segment, sideSegment, composite, effective, mainW, sideW, h), -1, 0});
+        ++mainIndex;
     }
     if (!reusedSegment)
         m_segmentsHeight = h;
@@ -3516,7 +3944,7 @@ void Backend::handleJobFinished(int exitCode, QProcess::ExitStatus exitStatus) {
     runNextJob();
 }
 
-void Backend::finishRender(bool ok) {
+void Backend::finishRender(bool ok, int errorCode, const QString &errorArg) {
     if (m_process->state() != QProcess::NotRunning)
         m_process->kill();
     const QString finishedProfileId = m_renderProfileId;
@@ -3579,7 +4007,7 @@ void Backend::finishRender(bool ok) {
         const bool signageWasPending = m_signageAfterRender;
         m_signageAfterRender = false;
         m_watchRefreshAfterRender = false;
-        setState(State::Error, -11);
+        setState(State::Error, errorCode, errorArg);
         refreshPreview();
         emit renderFinished(false);
         if (signageWasPending)

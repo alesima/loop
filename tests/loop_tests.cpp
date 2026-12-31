@@ -198,6 +198,64 @@ struct FakeTv {
 };
 
 
+// A tiny HTTP server for one downloadable file, with the counters and the
+// knobs (status, ETag, delay) a remote-cache test needs to turn.
+struct RemoteMediaServer {
+    QTcpServer server;
+    QByteArray body;
+    QString etag = "\"v1\"";
+    int status = 200;
+    int delayMs = 0;
+    int getCount = 0;
+    int headCount = 0;
+    QMap<QTcpSocket *, QByteArray> buffers;
+
+    bool start() {
+        QObject::connect(&server, &QTcpServer::newConnection, [this] {
+            while (server.hasPendingConnections()) {
+                auto *socket = server.nextPendingConnection();
+                QObject::connect(socket, &QTcpSocket::readyRead, &server, [this, socket] { onReady(socket); });
+            }
+        });
+        return server.listen(QHostAddress::LocalHost, 0);
+    }
+    QString url(const QString &path = "/photo.png") const {
+        return "http://127.0.0.1:" + QString::number(server.serverPort()) + path;
+    }
+    void onReady(QTcpSocket *socket) {
+        QByteArray &buffer = buffers[socket];
+        buffer += socket->readAll();
+        const int headerEnd = buffer.indexOf("\r\n\r\n");
+        if (headerEnd < 0)
+            return;
+        const bool head = QString::fromUtf8(buffer.left(headerEnd)).startsWith("HEAD");
+        if (head)
+            ++headCount;
+        else
+            ++getCount;
+        buffers.remove(socket);
+        if (delayMs > 0) {
+            QTimer::singleShot(delayMs, socket, [this, socket, head] { respond(socket, head); });
+            return;
+        }
+        respond(socket, head);
+    }
+    void respond(QTcpSocket *socket, bool head) {
+        if (socket->state() == QAbstractSocket::UnconnectedState)
+            return;
+        const int length = status == 200 ? body.size() : 0;
+        QString headers = "HTTP/1.1 " + QString::number(status) + (status == 200 ? " OK" : " Error")
+                          + "\r\nContent-Length: " + QString::number(length)
+                          + "\r\nContent-Type: image/png\r\n";
+        if (!etag.isEmpty())
+            headers += "ETag: " + etag + "\r\n";
+        headers += "Connection: close\r\n\r\n";
+        socket->write(headers.toUtf8() + (head || status != 200 ? QByteArray() : body));
+        QObject::connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+        socket->disconnectFromHost();
+    }
+};
+
 class FakePicker : public FilePicker {
 public:
     void openMedia() override { opened = true; }
@@ -427,6 +485,116 @@ private slots:
         QCOMPARE(backend.items().first().toMap().value("kind").toString(), QString("image"));
         QCOMPARE(Backend::kindForPath("clip.MKV"), QString("video"));
         QCOMPARE(Backend::kindForPath("song.mp3"), QString());
+    }
+
+    void remoteUrlRendersCachesAndRevalidates() {
+        QVERIFY2(!QStandardPaths::findExecutable("ffmpeg").isEmpty(), "ffmpeg not found");
+        QVERIFY2(!QStandardPaths::findExecutable("ffprobe").isEmpty(), "ffprobe not found");
+        QTemporaryDir dir;
+        const QByteArray png = QByteArray::fromBase64(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg==");
+        QVERIFY(!png.isEmpty());
+        RemoteMediaServer media;
+        media.body = png;
+        QVERIFY(media.start());
+
+        // The cache rules, without a server: only ETag and size agree is fresh.
+        QVERIFY(Backend::isRemoteUrl("https://example.com/a/photo.JPG?token=1"));
+        QVERIFY(!Backend::isRemoteUrl("ftp://example.com/photo.png"));
+        QVERIFY(!Backend::isRemoteUrl("https://example.com/song.mp3"));
+        QCOMPARE(Backend::kindForUrl(QUrl("http://example.com/clip.mp4?token=1")), QString("video"));
+        QVERIFY(Backend::remoteCacheFresh("\"v1\"", png.size(), "\"v1\"", png.size()));
+        QVERIFY(!Backend::remoteCacheFresh("\"v1\"", png.size(), "\"v2\"", png.size()));
+        QVERIFY(!Backend::remoteCacheFresh("\"v1\"", png.size(), "\"v1\"", png.size() + 1));
+        QVERIFY(!Backend::remoteCacheFresh("\"v1\"", -1, "\"v1\"", png.size()));
+        QVERIFY(Backend::remoteCacheKey(media.url()) == Backend::remoteCacheKey(media.url()));
+
+        Backend backend(nullptr, dir.path());
+        backend.loadPlaylist();
+        backend.addMediaUrl("ftp://127.0.0.1/photo.png");
+        QCOMPARE(backend.items().size(), 0);
+        backend.addMediaUrl(media.url());
+        QCOMPARE(backend.items().size(), 1);
+        QCOMPARE(backend.items().first().toMap().value("kind").toString(), QString("image"));
+        QCOMPARE(backend.items().first().toMap().value("url").toString(), media.url());
+        QVERIFY(backend.items().first().toMap().value("remote").toBool());
+        QVERIFY(!backend.items().first().toMap().value("missing").toBool());
+
+        backend.render();
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.rendering() && QFileInfo::exists(dir.filePath("loop.mp4")), 60000);
+        QCOMPARE(media.getCount, 1);
+
+        // The URL, not the cache path, is what a reload puts back.
+        {
+            Backend reloaded(nullptr, dir.path());
+            reloaded.loadPlaylist();
+            QCOMPARE(reloaded.items().size(), 1);
+            QCOMPARE(reloaded.items().first().toMap().value("url").toString(), media.url());
+        }
+
+        // Unchanged ETag and size: revalidated, but the body is not downloaded again.
+        backend.render();
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.rendering() && QFileInfo::exists(dir.filePath("loop.mp4")), 60000);
+        QCOMPARE(media.getCount, 1);
+        QVERIFY(media.headCount >= 1);
+
+        // A changed ETag is a changed file: the body comes down again.
+        media.etag = "\"v2\"";
+        backend.render();
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.rendering() && QFileInfo::exists(dir.filePath("loop.mp4")), 60000);
+        QCOMPARE(media.getCount, 2);
+    }
+
+    void remoteDownloadFailureKeepsPreviousLoop() {
+        QVERIFY2(!QStandardPaths::findExecutable("ffmpeg").isEmpty(), "ffmpeg not found");
+        QVERIFY2(!QStandardPaths::findExecutable("ffprobe").isEmpty(), "ffprobe not found");
+        QTemporaryDir dir;
+        const QByteArray png = QByteArray::fromBase64(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg==");
+        RemoteMediaServer media;
+        media.body = png;
+        QVERIFY(media.start());
+
+        Backend backend(nullptr, dir.path());
+        backend.loadPlaylist();
+        backend.addMediaUrl(media.url());
+        backend.render();
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.rendering() && QFileInfo::exists(dir.filePath("loop.mp4")), 60000);
+        const QByteArray goodLoop = [&] {
+            QFile file(dir.filePath("loop.mp4"));
+            return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+        }();
+        QVERIFY(!goodLoop.isEmpty());
+        auto loopUnchanged = [&] {
+            QFile file(dir.filePath("loop.mp4"));
+            return file.open(QIODevice::ReadOnly) && file.readAll() == goodLoop;
+        };
+        auto expectKeptLoopAndItemReported = [&] {
+            QTRY_VERIFY_WITH_TIMEOUT(!backend.rendering(), 15000);
+            QVERIFY(loopUnchanged());
+            QVERIFY2(backend.statusText().contains(media.url()), qPrintable(backend.statusText()));
+        };
+
+        // The server fails: the render stops at the item, the loop on disk stays.
+        media.status = 500;
+        media.etag = "\"v2\"";
+        backend.render();
+        expectKeptLoopAndItemReported();
+
+        // Over the size limit: the download is aborted, not stored or rendered.
+        media.status = 200;
+        backend.setRemoteMaxBytes(png.size() - 1);
+        backend.render();
+        expectKeptLoopAndItemReported();
+        backend.setRemoteMaxBytes(Backend::kRemoteMaxBytes);
+
+        // Slower than the timeout: the item fails instead of stalling the render.
+        media.delayMs = 5000;
+        backend.setRemoteTimeoutMs(300);
+        backend.render();
+        expectKeptLoopAndItemReported();
+        media.delayMs = 0;
+        backend.setRemoteTimeoutMs(Backend::kRemoteTimeoutMs);
     }
 
     void watchPlanMapsFilesToItems() {
@@ -1131,6 +1299,120 @@ private slots:
         // A video is not a track, and kindForPath still says so: dropping
         // an mp3 in a watch folder must not make it a playlist item.
         QCOMPARE(Backend::kindForPath("/media/store.mp3"), QString());
+    }
+
+    void splitLayoutShapesTheFilterGraph() {
+        // Geometry: main two thirds (even widths), side the rest, both sizes.
+        QCOMPARE(Backend::splitMainWidth(1280), 852);
+        QCOMPARE(Backend::splitSideWidth(1280), 428);
+        QCOMPARE(Backend::splitMainWidth(1920), 1280);
+        QCOMPARE(Backend::splitSideWidth(1920), 640);
+        QCOMPARE(Backend::splitMainWidth(0), 0);
+        QCOMPARE(Backend::splitSideWidth(-4), 0);
+
+        // Pairing: k-th side with k-th main; the last side stays; none = -1.
+        QCOMPARE(Backend::splitSideItemIndex(0, 0), -1);
+        QCOMPARE(Backend::splitSideItemIndex(0, 3), 0);
+        QCOMPARE(Backend::splitSideItemIndex(2, 3), 2);
+        QCOMPARE(Backend::splitSideItemIndex(5, 3), 2);
+        QCOMPARE(Backend::splitSideItemIndex(-1, 3), -1);
+
+        // The composite graph: both halves normalised, hstacked, trimmed
+        // to the main item's duration, carrying the main's sound.
+        const QStringList composite = Backend::splitCompositeArgs("/c/main.mp4", "/c/side.mp4", "/c/split-0.mp4",
+                                                                  8.0, 852, 428, 720);
+        const QString graph = composite.join(' ');
+        QVERIFY(composite.contains("/c/main.mp4"));
+        QVERIFY(composite.contains("/c/side.mp4"));
+        QVERIFY(graph.contains("[0:v]fps=30,format=yuv420p[left]"));
+        QVERIFY(graph.contains("[1:v]fps=30,format=yuv420p[right]"));
+        QVERIFY(graph.contains("[left][right]hstack=inputs=2,format=yuv420p[v]"));
+        QVERIFY(graph.contains("[0:a]aresample=48000"));
+        QVERIFY(composite.contains("-t"));
+        QVERIFY(composite.contains("8.000"));
+        QVERIFY(graph.contains("libx264"));
+        QVERIFY(Backend::splitCompositeArgs("", "/c/side.mp4", "/c/o.mp4", 8, 852, 428, 720).isEmpty());
+        QVERIFY(Backend::splitCompositeArgs("/c/main.mp4", "/c/side.mp4", "/c/o.mp4", 0, 852, 428, 720).isEmpty());
+        QVERIFY(Backend::splitCompositeArgs("/c/main.mp4", "/c/side.mp4", "/c/o.mp4", 8, 852, 0, 720).isEmpty());
+
+        // Blank strip and side slide share the dark slide background at
+        // strip size; full-frame builders are tested above, unchanged.
+        const QStringList blank = Backend::sideBlankSegmentArgs("/c/side.mp4", 8, 428, 720);
+        QVERIFY(blank.join(' ').contains("color=c=0x14171d:s=428x720:r=30"));
+        QVERIFY(blank.join(' ').contains("anullsrc"));
+        QVERIFY(Backend::sideBlankSegmentArgs("", 8, 428, 720).isEmpty());
+        QVERIFY(Backend::sideBlankSegmentArgs("/c/side.mp4", 0, 428, 720).isEmpty());
+        const QStringList side =
+            Backend::textSegmentArgs("/c/side.mp4", "/c/t.txt", "/c/b.txt", "/f/Bold.ttf", "/f/Regular.ttf", 8,
+                                     Backend::splitSideWidth(1280), 720);
+        QVERIFY(side.join(' ').contains("color=c=0x14171d:s=428x720:r=30"));
+        QVERIFY(side.join(' ').contains("drawtext=fontfile=/f/Bold.ttf"));
+    }
+
+    void splitLayoutAndSideZonesPersistPerProfile() {
+        QTemporaryDir dir;
+        const QByteArray png = QByteArray::fromBase64(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg==");
+        QVERIFY(!png.isEmpty());
+        FakePicker picker;
+        {
+            Backend backend(&picker, dir.path());
+            backend.loadPlaylist();
+            QVERIFY(!backend.splitLayout());
+            QVERIFY(write(dir.filePath("a.png"), png));
+            picker.select({QUrl::fromLocalFile(dir.filePath("a.png"))});
+            QCOMPARE(backend.items().size(), 1);
+            backend.addTextSlide("Headline", "Main text", 6);
+            backend.addClockSlide("HH:mm", QString(), 8, 0);
+            backend.setItemSide(2, true);
+            // Media can never leave the main sequence for the strip.
+            backend.setItemSide(0, true);
+            QCOMPARE(backend.items().at(0).toMap().value("zone").toString(), QStringLiteral("main"));
+            QCOMPARE(backend.items().at(1).toMap().value("zone").toString(), QStringLiteral("main"));
+            QCOMPARE(backend.items().at(2).toMap().value("zone").toString(), QStringLiteral("side"));
+            backend.setSplitLayout(true);
+            QVERIFY(backend.splitLayout());
+        }
+        Backend backend(nullptr, dir.path());
+        backend.loadPlaylist();
+        QVERIFY(backend.splitLayout());
+        QCOMPARE(backend.items().at(2).toMap().value("zone").toString(), QStringLiteral("side"));
+        backend.setSplitLayout(false);
+        QVERIFY(!backend.splitLayout());
+    }
+
+    void splitLayoutRendersMainBesideSideStrip() {
+        QVERIFY2(!QStandardPaths::findExecutable("ffmpeg").isEmpty(), "ffmpeg not found");
+        QVERIFY2(!QStandardPaths::findExecutable("ffprobe").isEmpty(), "ffprobe not found");
+        QTemporaryDir dir;
+        const QByteArray png = QByteArray::fromBase64(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg==");
+        QVERIFY(!png.isEmpty());
+        FakePicker picker;
+        Backend backend(&picker, dir.path());
+        backend.loadPlaylist();
+        QVERIFY(write(dir.filePath("a.png"), png));
+        picker.select({QUrl::fromLocalFile(dir.filePath("a.png"))});
+        QCOMPARE(backend.items().size(), 1);
+        backend.setItemDuration(0, 2);
+        backend.setSplitLayout(true);
+        backend.render();
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.rendering() && QFileInfo::exists(dir.filePath("loop.mp4")), 60000);
+
+        QProcess probe;
+        probe.setProgram(QStandardPaths::findExecutable("ffprobe"));
+        probe.setArguments({"-v", "error", "-show_entries", "stream=width,height", "-show_entries",
+                            "format=duration", "-of", "default=noprint_wrappers=1", dir.filePath("loop.mp4")});
+        probe.start();
+        QVERIFY(probe.waitForFinished(30000));
+        QCOMPARE(probe.exitCode(), 0);
+        const QString info = QString::fromUtf8(probe.readAllStandardOutput());
+        QVERIFY(info.contains("width=1280"));
+        QVERIFY(info.contains("height=720"));
+        const auto match = QRegularExpression(R"(duration=([\d.]+))").match(info);
+        QVERIFY(match.hasMatch());
+        const double seconds = match.captured(1).toDouble();
+        QVERIFY(seconds > 1.5 && seconds < 2.5);
     }
 
     void backgroundTrackPersistsPerProfile() {

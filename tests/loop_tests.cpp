@@ -1070,6 +1070,120 @@ private slots:
         QCOMPARE(Backend::kindForPath("/media/store.mp3"), QString());
     }
 
+    void splitLayoutShapesTheFilterGraph() {
+        // Geometry: main two thirds (even widths), side the rest, both sizes.
+        QCOMPARE(Backend::splitMainWidth(1280), 852);
+        QCOMPARE(Backend::splitSideWidth(1280), 428);
+        QCOMPARE(Backend::splitMainWidth(1920), 1280);
+        QCOMPARE(Backend::splitSideWidth(1920), 640);
+        QCOMPARE(Backend::splitMainWidth(0), 0);
+        QCOMPARE(Backend::splitSideWidth(-4), 0);
+
+        // Pairing: k-th side with k-th main; the last side stays; none = -1.
+        QCOMPARE(Backend::splitSideItemIndex(0, 0), -1);
+        QCOMPARE(Backend::splitSideItemIndex(0, 3), 0);
+        QCOMPARE(Backend::splitSideItemIndex(2, 3), 2);
+        QCOMPARE(Backend::splitSideItemIndex(5, 3), 2);
+        QCOMPARE(Backend::splitSideItemIndex(-1, 3), -1);
+
+        // The composite graph: both halves normalised, hstacked, trimmed
+        // to the main item's duration, carrying the main's sound.
+        const QStringList composite = Backend::splitCompositeArgs("/c/main.mp4", "/c/side.mp4", "/c/split-0.mp4",
+                                                                  8.0, 852, 428, 720);
+        const QString graph = composite.join(' ');
+        QVERIFY(composite.contains("/c/main.mp4"));
+        QVERIFY(composite.contains("/c/side.mp4"));
+        QVERIFY(graph.contains("[0:v]fps=30,format=yuv420p[left]"));
+        QVERIFY(graph.contains("[1:v]fps=30,format=yuv420p[right]"));
+        QVERIFY(graph.contains("[left][right]hstack=inputs=2,format=yuv420p[v]"));
+        QVERIFY(graph.contains("[0:a]aresample=48000"));
+        QVERIFY(composite.contains("-t"));
+        QVERIFY(composite.contains("8.000"));
+        QVERIFY(graph.contains("libx264"));
+        QVERIFY(Backend::splitCompositeArgs("", "/c/side.mp4", "/c/o.mp4", 8, 852, 428, 720).isEmpty());
+        QVERIFY(Backend::splitCompositeArgs("/c/main.mp4", "/c/side.mp4", "/c/o.mp4", 0, 852, 428, 720).isEmpty());
+        QVERIFY(Backend::splitCompositeArgs("/c/main.mp4", "/c/side.mp4", "/c/o.mp4", 8, 852, 0, 720).isEmpty());
+
+        // Blank strip and side slide share the dark slide background at
+        // strip size; full-frame builders are tested above, unchanged.
+        const QStringList blank = Backend::sideBlankSegmentArgs("/c/side.mp4", 8, 428, 720);
+        QVERIFY(blank.join(' ').contains("color=c=0x14171d:s=428x720:r=30"));
+        QVERIFY(blank.join(' ').contains("anullsrc"));
+        QVERIFY(Backend::sideBlankSegmentArgs("", 8, 428, 720).isEmpty());
+        QVERIFY(Backend::sideBlankSegmentArgs("/c/side.mp4", 0, 428, 720).isEmpty());
+        const QStringList side =
+            Backend::textSegmentArgs("/c/side.mp4", "/c/t.txt", "/c/b.txt", "/f/Bold.ttf", "/f/Regular.ttf", 8,
+                                     Backend::splitSideWidth(1280), 720);
+        QVERIFY(side.join(' ').contains("color=c=0x14171d:s=428x720:r=30"));
+        QVERIFY(side.join(' ').contains("drawtext=fontfile=/f/Bold.ttf"));
+    }
+
+    void splitLayoutAndSideZonesPersistPerProfile() {
+        QTemporaryDir dir;
+        const QByteArray png = QByteArray::fromBase64(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg==");
+        QVERIFY(!png.isEmpty());
+        FakePicker picker;
+        {
+            Backend backend(&picker, dir.path());
+            backend.loadPlaylist();
+            QVERIFY(!backend.splitLayout());
+            QVERIFY(write(dir.filePath("a.png"), png));
+            picker.select({QUrl::fromLocalFile(dir.filePath("a.png"))});
+            QCOMPARE(backend.items().size(), 1);
+            backend.addTextSlide("Headline", "Main text", 6);
+            backend.addClockSlide("HH:mm", QString(), 8, 0);
+            backend.setItemSide(2, true);
+            // Media can never leave the main sequence for the strip.
+            backend.setItemSide(0, true);
+            QCOMPARE(backend.items().at(0).toMap().value("zone").toString(), QStringLiteral("main"));
+            QCOMPARE(backend.items().at(1).toMap().value("zone").toString(), QStringLiteral("main"));
+            QCOMPARE(backend.items().at(2).toMap().value("zone").toString(), QStringLiteral("side"));
+            backend.setSplitLayout(true);
+            QVERIFY(backend.splitLayout());
+        }
+        Backend backend(nullptr, dir.path());
+        backend.loadPlaylist();
+        QVERIFY(backend.splitLayout());
+        QCOMPARE(backend.items().at(2).toMap().value("zone").toString(), QStringLiteral("side"));
+        backend.setSplitLayout(false);
+        QVERIFY(!backend.splitLayout());
+    }
+
+    void splitLayoutRendersMainBesideSideStrip() {
+        QVERIFY2(!QStandardPaths::findExecutable("ffmpeg").isEmpty(), "ffmpeg not found");
+        QVERIFY2(!QStandardPaths::findExecutable("ffprobe").isEmpty(), "ffprobe not found");
+        QTemporaryDir dir;
+        const QByteArray png = QByteArray::fromBase64(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg==");
+        QVERIFY(!png.isEmpty());
+        FakePicker picker;
+        Backend backend(&picker, dir.path());
+        backend.loadPlaylist();
+        QVERIFY(write(dir.filePath("a.png"), png));
+        picker.select({QUrl::fromLocalFile(dir.filePath("a.png"))});
+        QCOMPARE(backend.items().size(), 1);
+        backend.setItemDuration(0, 2);
+        backend.setSplitLayout(true);
+        backend.render();
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.rendering() && QFileInfo::exists(dir.filePath("loop.mp4")), 60000);
+
+        QProcess probe;
+        probe.setProgram(QStandardPaths::findExecutable("ffprobe"));
+        probe.setArguments({"-v", "error", "-show_entries", "stream=width,height", "-show_entries",
+                            "format=duration", "-of", "default=noprint_wrappers=1", dir.filePath("loop.mp4")});
+        probe.start();
+        QVERIFY(probe.waitForFinished(30000));
+        QCOMPARE(probe.exitCode(), 0);
+        const QString info = QString::fromUtf8(probe.readAllStandardOutput());
+        QVERIFY(info.contains("width=1280"));
+        QVERIFY(info.contains("height=720"));
+        const auto match = QRegularExpression(R"(duration=([\d.]+))").match(info);
+        QVERIFY(match.hasMatch());
+        const double seconds = match.captured(1).toDouble();
+        QVERIFY(seconds > 1.5 && seconds < 2.5);
+    }
+
     void backgroundTrackPersistsPerProfile() {
         QTemporaryDir dir;
         Backend backend(nullptr, dir.path());

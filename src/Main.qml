@@ -229,6 +229,26 @@ ApplicationWindow {
                 spacing: 12
 
                 Label {
+                    Layout.preferredWidth: 110
+                    text: qsTr("Layout")
+                    font.bold: true
+                }
+                ComboBox {
+                    objectName: "splitLayoutCombo"
+                    model: [qsTr("Full"), qsTr("Split")]
+                    currentIndex: backend.splitLayout ? 1 : 0
+                    Material.roundedScale: theme.radius
+                    focusPolicy: Qt.NoFocus
+                    onActivated: index => backend.splitLayout = index === 1
+                }
+                Item { Layout.fillWidth: true }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 12
+
+                Label {
                     // Sized to the text, not fixed: "Overvågningsmappe" in
                     // Danish is wider than the Resolution column.
                     Layout.preferredWidth: implicitWidth
@@ -447,6 +467,15 @@ ApplicationWindow {
                         Label {
                             text: modelData.duration > 0 ? qsTr("%1s").arg(modelData.duration) : qsTr("Full length")
                             color: theme.colors.muted || theme.foreground
+                        }
+                        CheckBox {
+                            objectName: "itemSideCheck"
+                            visible: modelData.kind === "text" || modelData.kind === "clock"
+                            text: qsTr("Side")
+                            checked: modelData.zone === "side"
+                            Material.roundedScale: theme.radius
+                            focusPolicy: Qt.NoFocus
+                            onToggled: backend.setItemSide(index, checked)
                         }
                         CheckBox {
                             objectName: "itemKenBurnsCheck"

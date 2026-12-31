@@ -71,6 +71,15 @@ QString normalizedKenBurnsDirection(const QString &direction) {
     return direction == "out" || direction == "left" || direction == "right" ? direction : "in";
 }
 
+// Only a text or clock slide can leave the main sequence for the split
+// layout's side strip; anything else named there stays main, so a playlist
+// hand-edited into nonsense still renders its media full frame.
+QString normalizedItemZone(const QString &kind, const QString &zone) {
+    if (zone != "side")
+        return QStringLiteral("main");
+    return kind == "text" || kind == "clock" ? QStringLiteral("side") : QStringLiteral("main");
+}
+
 QString secondsText(double seconds) {
     return QString::number(seconds, 'f', 3);
 }
@@ -370,6 +379,22 @@ void Backend::setKenBurns(bool enabled) {
     if (!current || enabled == current->kenBurns)
         return;
     current->kenBurns = enabled;
+    current->dirty = true;
+    emit settingsChanged();
+    savePlaylist();
+    refreshPreview();
+}
+
+bool Backend::splitLayout() const {
+    const Profile *current = currentProfile();
+    return current ? current->splitLayout : false;
+}
+
+void Backend::setSplitLayout(bool enabled) {
+    Profile *current = currentProfile();
+    if (!current || enabled == current->splitLayout)
+        return;
+    current->splitLayout = enabled;
     current->dirty = true;
     emit settingsChanged();
     savePlaylist();
@@ -982,6 +1007,7 @@ void Backend::loadPlaylist() {
             item.duration = object.value("duration").toInt(8);
             item.kenBurns = object.value("kenBurns").toBool(true);
             item.kenBurnsDirection = normalizedKenBurnsDirection(object.value("kenBurnsDirection").toString());
+            item.zone = normalizedItemZone(item.kind, object.value("zone").toString());
             item.fromWatch = object.value("watch").toBool();
             // A slide saved before styles existed has none of these keys
             // and keeps the one look they all had.
@@ -1002,6 +1028,9 @@ void Backend::loadPlaylist() {
         // the one-second fade and photo motion simply become the defaults.
         profile.fadeSeconds = qBound(0.0, object.value("fadeSeconds").toDouble(1.0), 5.0);
         profile.kenBurns = object.value("kenBurns").toBool(true);
+        // Playlists saved before layouts existed have no key and keep the
+        // full-frame render they were saved with.
+        profile.splitLayout = object.value("layout").toString() == QStringLiteral("split");
         profile.items = parseItems(object.value("items").toArray());
         // The last style used, saved beside the items. A playlist saved
         // before it existed recovers it from the last slide in the list,
@@ -1130,6 +1159,7 @@ void Backend::savePlaylist() {
                                      {"duration", item.duration},
                                      {"kenBurns", item.kenBurns},
                                      {"kenBurnsDirection", item.kenBurnsDirection},
+                                     {"zone", item.zone},
                                      {"watch", item.fromWatch},
                                      {"slideBackground", item.slideBackground},
                                      {"slideTextColor", item.slideTextColor},
@@ -1141,6 +1171,7 @@ void Backend::savePlaylist() {
                                     {"items", array},
                                     {"fadeSeconds", profile.fadeSeconds},
                                     {"kenBurns", profile.kenBurns},
+                                    {"layout", profile.splitLayout ? QStringLiteral("split") : QStringLiteral("full")},
                                     {"watchFolder", profile.watchFolder},
                                     {"watchFolderEnabled", profile.watchFolderEnabled},
                                     {"backgroundTrack", profile.backgroundTrack},
@@ -1426,6 +1457,7 @@ void Backend::rebuildItemsCache() {
                                  {"duration", item.duration},
                                  {"kenBurns", item.kenBurns},
                                  {"kenBurnsDirection", item.kenBurnsDirection},
+                                 {"zone", item.zone},
                                  {"watch", item.fromWatch},
                                  {"slideBackground", item.slideBackground},
                                  {"slideTextColor", item.slideTextColor},
@@ -1711,6 +1743,19 @@ void Backend::setItemKenBurns(int index, bool enabled) {
     if (item.kenBurns == enabled)
         return;
     item.kenBurns = enabled;
+    markCurrentDirty();
+    rebuildItemsCache();
+    savePlaylist();
+}
+
+void Backend::setItemSide(int index, bool side) {
+    if (index < 0 || index >= currentItems().size())
+        return;
+    Item &item = currentItems()[index];
+    const QString zone = normalizedItemZone(item.kind, side ? QStringLiteral("side") : QStringLiteral("main"));
+    if (item.zone == zone)
+        return;
+    item.zone = zone;
     markCurrentDirty();
     rebuildItemsCache();
     savePlaylist();
@@ -2632,6 +2677,52 @@ QStringList Backend::textSegmentArgs(const QString &out, const QString &titleFil
             "-c:a", "aac", "-b:a", "128k", out};
 }
 
+int Backend::splitMainWidth(int w) {
+    if (w < 2)
+        return 0;
+    const int main = (w * 2 / 3) & ~1;
+    return main >= 2 ? main : 0;
+}
+
+int Backend::splitSideWidth(int w) {
+    const int main = splitMainWidth(w);
+    return main > 0 ? w - main : 0;
+}
+
+int Backend::splitSideItemIndex(int mainIndex, int sideCount) {
+    if (mainIndex < 0 || sideCount <= 0)
+        return -1;
+    return qMin(mainIndex, sideCount - 1);
+}
+
+QStringList Backend::sideBlankSegmentArgs(const QString &out, int duration, int w, int h) {
+    if (out.isEmpty() || duration <= 0 || w <= 0 || h <= 0)
+        return {};
+    // The text slides' dark background at strip size, same silent track as every segment.
+    return {"-y", "-f", "lavfi", "-i",
+            "color=c=0x14171d:s=" + QString::number(w) + 'x' + QString::number(h) + ":r=30",
+            "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
+            "-t", QString::number(duration), "-filter_complex", "[0:v]format=yuv420p[v];[1:a]aresample=48000[a]",
+            "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-profile:v", "main", "-level", "4.1", "-preset",
+            "veryfast", "-crf", "20", "-c:a", "aac", "-b:a", "128k", out};
+}
+
+QStringList Backend::splitCompositeArgs(const QString &mainSegment, const QString &sideSegment, const QString &out,
+                                        double duration, int mainWidth, int sideWidth, int h) {
+    if (mainSegment.isEmpty() || sideSegment.isEmpty() || out.isEmpty() || duration <= 0 || mainWidth < 2
+        || sideWidth < 2 || h <= 0)
+        return {};
+    // Both halves to 30 fps yuv420p for hstack, output trimmed to the main
+    // item's duration (the side was generated a touch longer, in whole
+    // seconds); the sound stays the main's.
+    const QString filter = "[0:v]fps=30,format=yuv420p[left];[1:v]fps=30,format=yuv420p[right];"
+                           "[left][right]hstack=inputs=2,format=yuv420p[v];"
+                           "[0:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a]";
+    return {"-y", "-i", mainSegment, "-i", sideSegment, "-filter_complex", filter, "-map", "[v]", "-map", "[a]",
+            "-t",        secondsText(duration), "-c:v", "libx264", "-profile:v", "main", "-level", "4.1",
+            "-preset",   "veryfast", "-crf", "20", "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2", out};
+}
+
 QStringList Backend::rotationArgs(const QString &loopPath, const QString &outPath, double offsetSec) {
     // The rotated loop starts where the last session stopped: everything
     // from the offset to the end, then the head of the loop again. TVs that
@@ -2683,6 +2774,36 @@ QString Backend::concatListText(const QStringList &segments) {
 }
 
 // --- clock refresh ------------------------------------------------------------
+
+bool Backend::isSideItem(const Item &item) const {
+    return item.zone == "side" && (item.kind == "text" || item.kind == "clock");
+}
+
+QStringList Backend::segmentArgsForItem(const Profile *profile, const Item &item, const QString &out,
+                                        int textDuration, int w, int h, const QString &textStem,
+                                        const QDateTime &when, const QLocale &locale) {
+    if (item.kind == "image")
+        return imageSegmentArgs(item.path, out, item.duration, w, h, profile->kenBurns && item.kenBurns,
+                                item.kenBurnsDirection);
+    if (item.kind == "video")
+        return videoSegmentArgs(item.path, out, item.duration, w, h, item.hasAudio);
+    // Text and clock alike: the lines are formatted at `when` into the
+    // stem's files, and textDuration is how long they are drawn — the
+    // item's own seconds full frame, the paired main's in the side strip.
+    const QString titleFile = cacheDir() + '/' + textStem + "-title.txt";
+    const QString bodyFile = cacheDir() + '/' + textStem + "-body.txt";
+    const QStringList lines = dynamicItemLines(item, when, locale);
+    auto writeTextFile = [](const QString &path, const QString &content) {
+        QFile handle(path);
+        if (handle.open(QIODevice::WriteOnly))
+            handle.write(content.toUtf8());
+    };
+    writeTextFile(titleFile, lines.value(0));
+    writeTextFile(bodyFile, lines.value(1));
+    return textSegmentArgs(out, titleFile, bodyFile, fontFile(true), fontFile(false), textDuration, w, h,
+                           item.slideBackground, item.slideTextColor, item.slideScale, item.slideLayout,
+                           lines.value(1).count('\n') + 1);
+}
 
 bool Backend::isDynamicItem(const Item &item) const {
     return item.kind == "clock"
@@ -3242,6 +3363,18 @@ bool Backend::queueRender(const QStringList &profileIds) {
             emit renderFinished(false);
             return false;
         }
+        // A split layout needs a main sequence to hang its strip on: a
+        // playlist of only side slides has nothing to accompany.
+        if (profile->splitLayout) {
+            bool hasMain = false;
+            for (const Item &item : profile->items)
+                hasMain = hasMain || !isSideItem(item);
+            if (!hasMain) {
+                setState(State::Error, -5);
+                emit renderFinished(false);
+                return false;
+            }
+        }
         for (const Item &item : profile->items) {
             if (item.kind != "text" && item.kind != "clock" && !QFileInfo::exists(item.path)) {
                 setState(State::Error, -8, QFileInfo(item.path).fileName());
@@ -3282,7 +3415,7 @@ void Backend::startNextProfileRender() {
     m_renderProfileId = m_renderQueue.takeFirst();
     Profile *profile = profileById(m_renderProfileId);
     QDir().mkpath(cacheDir());
-    for (const QFileInfo &old : QDir(cacheDir()).entryInfoList({"seg-*.mp4"}))
+    for (const QFileInfo &old : QDir(cacheDir()).entryInfoList({"seg-*.mp4", "split-*.mp4"}))
         QFile::remove(old.absoluteFilePath());
     m_renderMode = RenderMode::Normal;
     m_jobs.clear();
@@ -3323,53 +3456,73 @@ void Backend::buildSegments() {
     const QLocale locale;
     m_pendingClockSnapshot.clear();
     m_pendingClockRenderedAt = buildNow;
+    for (const Item &item : profile->items) {
+        if (isDynamicItem(item))
+            m_pendingClockSnapshot.append(dynamicItemLines(item, buildNow, locale).join('\n'));
+    }
+    // Split layout: mains keep the timeline at two thirds of the width,
+    // each composited with its paired side item into a full-frame segment,
+    // so the join below is the full-frame one. Side items never enter the
+    // timeline alone; with the layout off they are ordinary items, as before.
+    const bool split = profile->splitLayout;
+    const int mainW = split ? splitMainWidth(w) : w;
+    const int sideW = split ? splitSideWidth(w) : 0;
+    QList<int> sideIndexes;
+    for (int i = 0; i < profile->items.size(); ++i) {
+        if (split && isSideItem(profile->items.at(i)))
+            sideIndexes.append(i);
+    }
     bool reusedSegment = false;
     QStringList segments;
     QVector<double> durations;
+    int mainIndex = 0;
     for (int i = 0; i < profile->items.size(); ++i) {
         const Item &item = profile->items.at(i);
-        const QString segment = cacheDir() + QStringLiteral("/seg-%1.mp4").arg(i);
-        segments.append(segment);
+        if (split && isSideItem(item))
+            continue;
+        const QString segment = cacheDir() + (split ? QStringLiteral("/split-main-%1.mp4").arg(mainIndex)
+                                                    : QStringLiteral("/seg-%1.mp4").arg(i));
         const double effective = itemEffectiveDuration(item);
         m_plannedTotal += effective;
         const bool dynamic = isDynamicItem(item);
-        if (dynamic)
-            m_pendingClockSnapshot.append(dynamicItemLines(item, buildNow, locale).join('\n'));
         // A clock refresh re-encodes only what time changed; the other
         // segments from the last full render still match this playlist
         // (a manual render is what rebuilds them after an edit). The
         // resolution must still be theirs: the concat copy cannot mix
-        // sizes.
-        if (m_renderMode == RenderMode::ClockRefresh && !dynamic && m_segmentsHeight == h
+        // sizes. Split pairs never reuse: a pair rebuilds whole.
+        if (!split && m_renderMode == RenderMode::ClockRefresh && !dynamic && m_segmentsHeight == h
             && QFileInfo::exists(segment)) {
+            segments.append(segment);
             m_plannedDone += effective;
             durations.append(effective);
             reusedSegment = true;
             continue;
         }
-        QStringList args;
-        if (item.kind == "image") {
-            args = imageSegmentArgs(item.path, segment, item.duration, w, h,
-                                    profile->kenBurns && item.kenBurns, item.kenBurnsDirection);
-        } else if (item.kind == "video") {
-            args = videoSegmentArgs(item.path, segment, item.duration, w, h, item.hasAudio);
-        } else {
-            const QString titleFile = cacheDir() + QStringLiteral("/slide-%1-title.txt").arg(i);
-            const QString bodyFile = cacheDir() + QStringLiteral("/slide-%1-body.txt").arg(i);
-            const QStringList lines = dynamicItemLines(item, buildNow, locale);
-            auto writeTextFile = [](const QString &path, const QString &content) {
-                QFile handle(path);
-                if (handle.open(QIODevice::WriteOnly))
-                    handle.write(content.toUtf8());
-            };
-            writeTextFile(titleFile, lines.value(0));
-            writeTextFile(bodyFile, lines.value(1));
-            args = textSegmentArgs(segment, titleFile, bodyFile, fontFile(true), fontFile(false),
-                                   item.duration, w, h, item.slideBackground, item.slideTextColor,
-                                   item.slideScale, item.slideLayout, lines.value(1).count('\n') + 1);
-        }
+        const QString stem =
+            split ? QStringLiteral("split-%1-main").arg(mainIndex) : QStringLiteral("slide-%1").arg(i);
+        const QStringList args = segmentArgsForItem(profile, item, segment, item.duration, split ? mainW : w, h,
+                                                    stem, buildNow, locale);
         durations.append(effective);
         m_jobs.append(Job{args, i, effective});
+        if (!split) {
+            segments.append(segment);
+            continue;
+        }
+        // The strip for this pair, generated a touch longer than the main
+        // and trimmed to it by the composite, so it lasts exactly as long.
+        const int sidePos = splitSideItemIndex(mainIndex, sideIndexes.size());
+        const QString sideSegment = cacheDir() + QStringLiteral("/split-side-%1.mp4").arg(mainIndex);
+        const int sideDuration = qMax(1, static_cast<int>(std::ceil(effective)));
+        const QStringList sideArgs =
+            sidePos < 0
+                ? sideBlankSegmentArgs(sideSegment, sideDuration, sideW, h)
+                : segmentArgsForItem(profile, profile->items.at(sideIndexes.at(sidePos)), sideSegment, sideDuration,
+                                     sideW, h, QStringLiteral("split-%1-side").arg(mainIndex), buildNow, locale);
+        m_jobs.append(Job{sideArgs, -1, 0});
+        const QString composite = cacheDir() + QStringLiteral("/split-%1.mp4").arg(mainIndex);
+        segments.append(composite);
+        m_jobs.append(Job{splitCompositeArgs(segment, sideSegment, composite, effective, mainW, sideW, h), -1, 0});
+        ++mainIndex;
     }
     if (!reusedSegment)
         m_segmentsHeight = h;

@@ -45,7 +45,14 @@ stream; Loop renders a playlist into a stream worth leaving on all day.
    concatenation is copied through unchanged. Photos can drift instead of
    sitting still: the master **Ken Burns** switch and each photo's own
    checkbox turn a slow zoom in, zoom out, or pan on or off per photo.
-   Fades and photo motion re-encode, so that render takes longer; the
+   A profile's **Layout** can be **Split** instead of the default **Full**:
+    the items then play in a main zone on the left two thirds of the frame,
+    and text or clock slides marked **Side** in the list fill a strip on
+    the right with their own dark background. Side slides pair with the
+    main items in order (the last one stays when they run out) and each
+    lasts exactly as long as the main item beside it, so a side clock rides
+    the whole loop; with no side slide the strip stays blank. **Full**
+    renders exactly as before. Fades and photo motion re-encode, so that render takes longer; the
    progress bar covers the join as well as the segments. Each profile
    renders to its own file (`loop.mp4` for Default, `loop-profile-<n>.mp4`
    for the rest); **Start signage** renders any assigned profile whose

@@ -1,5 +1,7 @@
 # Loop
 
+[![Test](https://github.com/alesima/loop/actions/workflows/test.yml/badge.svg?branch=master)](https://github.com/alesima/loop/actions/workflows/test.yml)
+
 ![Loop, with a playlist ready and a Samsung TV found](docs/screenshot.png)
 
 **Digital signage for the TVs you already have.**
@@ -134,6 +136,28 @@ Developed and tested against a Samsung UN43NU7100 (2018, Tizen). Any DLNA
 MediaRenderer should work; containers and codecs the TV cannot decode are
 the TV's call — the render normalizes everything it can (see below).
 
+## Install
+
+On Arch Linux or Omarchy, install the `loop` package when it lands: an
+Omarchy package is in review in
+[omacom/omarchy-pkgs#6873](https://github.com/omacom/omarchy-pkgs/pull/6873),
+so build from source for now:
+
+```bash
+sudo pacman -S base-devel cmake dbus ffmpeg hicolor-icon-theme qt6-base qt6-declarative qt6-multimedia qt6-svg qt6-wayland xdg-desktop-portal noto-fonts
+git clone https://github.com/alesima/loop.git
+cd loop
+./bin/build
+./bin/test
+cmake --install build --prefix ~/.local   # per-user install (launcher icon included)
+```
+
+Runtime deps are `ffmpeg` and `ffprobe` (rendering), the Qt 6 modules
+above (including `qt6-multimedia` for the in-window preview), and
+`xdg-desktop-portal` for the file picker. Loop targets Linux desktop
+sessions; the optional user systemd service (`loop service install`)
+needs a systemd user session.
+
 ## Requirements
 
 - `ffmpeg` and `ffprobe` on PATH (rendering).
@@ -264,6 +288,16 @@ byte ranges from the loop server, render a real clock slide and promote its
 staged refresh at the replay, and check the i18n catalogs (`en.json` is
 the source list; `da` and `pt` ship complete).
 
+## Contributing
+
+Issues and pull requests are welcome. Build and run the tests before
+sending a pull request:
+
+```bash
+./bin/build
+./bin/test
+```
+
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT: see [LICENSE](LICENSE).
